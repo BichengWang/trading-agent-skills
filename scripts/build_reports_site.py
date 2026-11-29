@@ -373,7 +373,7 @@ def horizon_months(horizon: str) -> float | None:
     m = re.search(r"(\d+)\s*-\s*(\d+)\s*w\b", h)
     if m:
         return ((float(m.group(1)) + float(m.group(2))) / 2.0) * 12.0 / 52.0
-    m = re.search(r"(\d+)\s*w\b", h)
+    m = re.search(r"(\d+)\s*(?:weeks?|w)\b", h)
     if m:
         return float(m.group(1)) * 12.0 / 52.0
     m = re.search(r"(\d+)\s*-\s*(\d+)\s*quarters?", h)
