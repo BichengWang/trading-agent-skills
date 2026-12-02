@@ -53,6 +53,10 @@ def test_demotes_body_h3_to_h4(transform):
     assert body_h3 == []
 
 
+def test_preserves_older_value_review_wrapper(transform):
+    assert transform("### Value Reviewer\n# Findings\n") == "### Value Reviewer\n#### Findings\n"
+
+
 def test_demotes_body_h1_h2(transform):
     text = "### Market Analyst\n# Stray H1\n## Stray H2\nbody\n"
     out = transform(text)

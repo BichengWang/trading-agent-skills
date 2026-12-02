@@ -4,7 +4,7 @@ set -euo pipefail
 
 usage() {
   echo "usage: $0 TICKER [DATE] [--runtime claude|codex|omp] [--depth N] [--skills primary|all] [--value-lenses CSV]" >&2
-  echo "value lenses: buffett,duan,li-lu,munger,graham" >&2
+  echo "value lenses: buffett,duan,li-lu" >&2
   exit 2
 }
 
@@ -32,6 +32,10 @@ DATE="${POSITIONAL[1]:-$(date +%F)}"
 [[ "$DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "DATE must be YYYY-MM-DD" >&2; exit 2; }
 
 command -v uv >/dev/null || { echo "uv is required (https://docs.astral.sh/uv/)" >&2; exit 1; }
+case "$RUNTIME" in
+  claude|codex|omp) ;;
+  *) echo "unknown runtime: $RUNTIME (expected claude|codex|omp)" >&2; usage ;;
+esac
 cd "$ROOT"
 # Validate user inputs before they reach the runtime prompt. The CLI owns the
 # accepted method names, their canonical order and the primary/all defaults.
@@ -55,11 +59,14 @@ command -v "$RUNTIME" >/dev/null || { echo "runtime CLI not found: $RUNTIME" >&2
 
 selection=""
 if [[ -n "$METHODS" ]]; then
+  # Runtimes discover project skills at startup. Install the selected pinned
+  # packages before handing the run to the orchestrator.
+  uv run ta skills install --value-lenses "$METHODS"
   selection="Initialize the run with --skills all"
   if [[ -n "$VALUE_LENSES" ]]; then
     selection+=" --value-lenses $METHODS"
   fi
-  selection+=". "
+  selection+=". Invoke its published skill hooks with --runtime $RUNTIME. "
 elif [[ -n "$SKILLS" ]]; then
   selection="Initialize the run with --skills primary. "
 fi
@@ -89,9 +96,5 @@ case "$RUNTIME" in
     ;;
   omp)
     exec omp -p --no-session --cwd "$ROOT" "$PROMPT"
-    ;;
-  *)
-    echo "unknown runtime: $RUNTIME (expected claude|codex|omp)" >&2
-    usage
     ;;
 esac

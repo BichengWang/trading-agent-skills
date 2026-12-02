@@ -14,8 +14,8 @@ Runs the TradingAgents pipeline as a team of role subagents. You only sequence t
 | ticker | required | `--ticker` |
 | date | today (`YYYY-MM-DD`, not in the future) | `--date` |
 | analysts | `market,sentiment,news,fundamentals` | `--analysts` |
-| skills | `primary` (existing research roles) | `--skills all` adds a single value reviewer with Buffett, Duan Yongping, Li Lu, Munger and Graham methods |
-| value methods | all five when `--skills all` is used | `--value-lenses buffett,duan,li-lu` selects a subset and implies `all`; explicit `primary` conflicts |
+| skills | `primary` (existing research roles) | `--skills all` also invokes the published Buffett, Duan Yongping and Li Lu skills |
+| value skills | all three when `--skills all` is used | `--value-lenses buffett,li-lu` selects a subset and implies `all`. Explicit `primary` conflicts. |
 | depth | 1 | `--depth` (debate rounds and risk rounds) |
 | language | English | `--language` |
 | portfolio file | none | `--portfolio FILE` |
@@ -23,7 +23,7 @@ Runs the TradingAgents pipeline as a team of role subagents. You only sequence t
 
 Ask only for the ticker if it is missing; use defaults for the rest.
 
-The value review requires the fundamentals analyst. Preserve explicit analyst selections and surface a conflicting request. When a subset of value methods is requested, pass the list to init with `--value-lenses`.
+The value review requires the fundamentals analyst. Preserve explicit analyst selections and surface a conflicting request. Pass a requested subset to init with `--value-lenses`.
 
 ## Pipeline
 
@@ -34,7 +34,10 @@ flowchart TD
     M[market] & S[sentiment] & N[news] & F[fundamentals] & R[memory]
   end
   A -->|primary| D1
-  A -->|all| V[value_reviewer]
+  A -->|all or selected subset| V
+  subgraph V[value review: parallel]
+    B[buffett] & DY[duan] & LL[li-lu]
+  end
   V --> D1
   subgraph D1[research debate: sequential]
     BU[bull] --> BE[bear] --> BU2[bull ...]
@@ -51,9 +54,10 @@ flowchart TD
 
 ## Procedure
 
-1. `uv run ta run init --ticker T --date D [--analysts ...] [--skills primary|all] [--value-lenses CSV] [--depth N] [--language L] [--portfolio FILE] [--model-label L]`. It prints the run directory: call it `RUN` (absolute path).
+1. `uv run ta run init --ticker T --date D [--analysts ...] [--skills primary|all] [--value-lenses CSV] [--depth N] [--language L] [--portfolio FILE] [--model-label L]`. Init installs any selected published skills and prints the absolute run directory, called `RUN` below.
 2. Loop: `uv run ta run next --run RUN` prints `{"phase": ..., "roles": [...]}`.
    - `done`: leave the loop.
+   - `value_review`: run the commands in “Published skills” below, wait for each invocation, then call `next` again.
    - otherwise spawn one subagent per listed role (see "Spawning"), wait until all of them finish, then call `next` again. `next` is the only source of truth for what runs; never decide the order yourself.
 3. `uv run ta run finish --run RUN --reports-dir "${TRADINGAGENTS_REPORTS_DIR:-docs}"` prints JSON `{"report_dir", "complete_report", "rating"}`. The report lands in the repo's `docs/<TICKER>/<run>/` site tree unless `TRADINGAGENTS_REPORTS_DIR` is set.
 4. If the report landed under `docs/`: `uv run python scripts/report_workflow.py --analysis-date YYYYMMDD --allow-incomplete` (the run's date) to regenerate `docs/index.md` and the ticker hub and compile `_site/`. A validation failure means the report is missing a decision field: report the error.
@@ -61,15 +65,31 @@ flowchart TD
 
 ## Spawning
 
-Role to skill: market=`market-analyst`, sentiment=`sentiment-analyst`, news=`news-analyst`, fundamentals=`fundamentals-analyst`, value_reviewer=`value-reviewer`, bull=`bull-researcher`, bear=`bear-researcher`, research_manager=`research-manager`, trader=`trader`, aggressive=`aggressive-risk-analyst`, conservative=`conservative-risk-analyst`, neutral=`neutral-risk-analyst`, portfolio_manager=`portfolio-manager`, memory=`decision-reflection`.
+Primary role to skill: market=`market-analyst`, sentiment=`sentiment-analyst`, news=`news-analyst`, fundamentals=`fundamentals-analyst`, bull=`bull-researcher`, bear=`bear-researcher`, research_manager=`research-manager`, trader=`trader`, aggressive=`aggressive-risk-analyst`, conservative=`conservative-risk-analyst`, neutral=`neutral-risk-analyst`, portfolio_manager=`portfolio-manager`, memory=`decision-reflection`.
 
 Tier: `research_manager` and `portfolio_manager` are deep; every other role is quick.
 
-Give each subagent only: the role id, the skill name and `RUN`. Instruction text: `Use the <skill> skill. Run dir: <RUN>. Role: <role>.` Do not summarize or forward other roles' outputs: the rendered prompt already carries what the role may see.
+Give each primary subagent the role id, skill name and `RUN`. Instruction text: `Use the <skill> skill. Run dir: <RUN>. Role: <role>.` The rendered prompt carries the other roles' outputs that it needs.
+
+### Published skills
+
+For each role listed in the `value_review` phase, start this command from the repo root. Use the active runtime (`claude`, `codex` or `omp`) and launch the listed roles in parallel.
+
+```bash
+uv run ta run invoke "$role" --run "$RUN" --runtime "$runtime"
+```
+
+The CLI passes the dated packet to the installed skill using the runtime's published skill selector, captures its native response, and submits it. Wait for each process and check its exit status before continuing. `next` will list any remaining role. The roles are `buffett`, `duan` and `li-lu`. Their `hooks[role]` entries identify the published skill name, absolute installed `SKILL.md` path, repository, revision and source path.
+
+In an interactive environment that can delegate to workers but lacks the corresponding runtime executable, give one worker the role, run and hook entry. Have it:
+
+1. Read the complete dated task input from `uv run ta run prompt <role> --run "<RUN>"`.
+2. Invoke the installed skill identified by `hooks[role].path` with that packet. If your runtime invokes skills by name, verify that `hooks[role].skill` resolves to that path. Follow the upstream entry point and its relative resources.
+3. Save the full native response in `<RUN>/drafts/<role>.md` and submit it with `uv run ta run submit <role> --run "<RUN>" --file "<RUN>/drafts/<role>.md"`. Preserve its text, tables, headings and conclusions.
 
 ### Claude Code
 
-Use the Agent (Task) tool with `subagent_type` = the skill name (the `.claude/agents/<skill>.md` definitions pin `sonnet` for quick roles and `opus` for deep roles). Issue all calls of a phase in one message so they run in parallel.
+For primary roles use the Agent (Task) tool with `subagent_type` = the skill name (the `.claude/agents/<skill>.md` definitions pin `sonnet` for quick roles and `opus` for deep roles). Issue all calls of a phase in one message so they run in parallel.
 
 ### omp
 
@@ -92,11 +112,12 @@ codex exec -m gpt-6-luna -s workspace-write \
   "Use the market-analyst skill. Run dir: $RUN. Role: market." > "$RUN/drafts/market.codex.log" 2>&1 &
 ```
 
-Start every role of an `analysts` phase as a background job and `wait` for all of them; run single-role phases in the foreground. (`mkdir -p "$RUN/drafts"` first.)
+Start each worker of the `analysts` and `value_review` phases as a background job and `wait` for all of them. Run single-role debate and decision phases in the foreground. (`mkdir -p "$RUN/drafts"` first.)
 
 ## Parallelism rules
 
 - `analysts` phase: all listed roles in parallel, including `memory`.
+- `value_review` phase: all listed published skills in parallel, each writing its own draft.
 - Every other phase lists exactly one role: run it alone and wait for it. Debates are strictly sequential: each speaker's prompt depends on the previous speech.
 - One role per spawn; never batch two roles into one subagent.
 

@@ -51,18 +51,6 @@ def placeholders(template: str) -> set[str]:
     return set(_PLACEHOLDER.findall(template))
 
 
-def load_method(name: str) -> str:
-    """The value-review instructions for a selected, registered investment method."""
-    from ta_skills.value_review import VALUE_LENSES
-
-    if name not in VALUE_LENSES:
-        raise PromptError(f"unknown value-review method: {name!r}")
-    path = skills_dir() / "value-reviewer" / f"prompt-{name}.md"
-    if not path.is_file():
-        raise PromptError(f"prompt template not found: {path}")
-    return path.read_text(encoding="utf-8").strip()
-
-
 def render(template: str, values: dict[str, str]) -> str:
     """Substitute every ``{{name}}``; a missing or an unused value is a ``PromptError``."""
     wanted = placeholders(template)

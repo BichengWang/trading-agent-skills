@@ -1,14 +1,18 @@
 """Exercise value review through the same CLI and locked submissions that the role skills use."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from ta_skills import cli, run
+from ta_skills import cli, published_skills, run
 
 from .helpers import TRADE_DATE, drive, submit
+
+pytestmark = pytest.mark.usefixtures("offline_skill_install")
 
 
 def invoke(capsys, *args, expected_code=0):
@@ -36,7 +40,9 @@ def init(capsys, *args):
 
 
 @pytest.mark.parametrize("flags", [[], ["--skills", "primary"]])
-def test_primary_and_older_runs_reach_the_same_unmodified_debate(capsys, flags):
+def test_primary_and_older_runs_reach_the_same_unmodified_debate(
+    capsys, flags, offline_skill_install
+):
     directory = init(capsys, *flags)
     submit(directory, "fundamentals")
     submit(directory, "memory")
@@ -47,38 +53,63 @@ def test_primary_and_older_runs_reach_the_same_unmodified_debate(capsys, flags):
     legacy.pop("value_review", None)
     assert run.next_phase(legacy) == run.next_phase(state) == ("research_debate", ["bull"])
     assert run.render_role_prompt("bull", legacy) == run.render_role_prompt("bull", state)
+    assert not offline_skill_install
 
 
-def test_all_selects_every_method_in_one_review(capsys):
+def test_all_installs_and_schedules_three_independent_skills(capsys, offline_skill_install):
     directory = init(capsys, "--skills", "all")
     settings = run.load_state(directory)["run"]
     assert settings["skills"] == "all"
-    assert set(settings["value_lenses"]) == {"buffett", "duan", "li-lu", "munger", "graham"}
+    assert settings["value_lenses"] == ["buffett", "duan", "li-lu"]
+    assert offline_skill_install == [("buffett", "duan", "li-lu")]
     submit(directory, "fundamentals")
     submit(directory, "memory")
-    assert json.loads(invoke(capsys, "run", "next", "--run", directory)) == {
-        "phase": "value_review",
-        "roles": ["value_reviewer"],
-    }
+    step = json.loads(invoke(capsys, "run", "next", "--run", directory))
+    assert (step["phase"], step["roles"]) == ("value_review", ["buffett", "duan", "li-lu"])
+    # The aggregate and the subsequent debate retain each concurrently submitted report.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(lambda role: submit(directory, role), reversed(step["roles"])))
+    assert all(result["accepted"] for result in results)
+    assert run.next_phase(run.load_state(directory)) == ("research_debate", ["bull"])
+    review = run.load_state(directory)["value_review"]
+    positions = [review.index(f"{lens} argument") for lens in settings["value_lenses"]]
+    assert positions == sorted(positions)
+
+
+@pytest.mark.parametrize(
+    "original, completed, remaining",
+    [
+        (["buffett", "munger", "graham", "li-lu"], False, ["buffett", "li-lu"]),
+        (["munger", "graham"], False, []),
+        (["munger", "graham"], True, []),
+    ],
+)
+def test_legacy_value_runs_resume_without_repeating_completed_reviews(
+    capsys, original, completed, remaining
+):
+    directory = init(capsys)
+    submit(directory, "fundamentals")
+    submit(directory, "memory")
+    state = run.load_state(directory)
+    state["run"].update(skills="all", value_lenses=original)
+    if completed:
+        state["run"]["done_roles"].append("value_reviewer")
+        state["value_review"] = "Original combined review."
+    run._migrate_unfinished_value_review(state)
+    if completed:
+        assert state["run"]["value_lenses"] == original
+        assert state["value_review"] == "Original combined review."
+    else:
+        assert state["run"]["value_lenses"] == remaining
+        assert state["run"]["legacy_value_lenses"] == original
+    assert run.next_phase(state) == (
+        ("value_review", remaining) if remaining else ("research_debate", ["bull"])
+    )
 
 
 def test_finishing_primary_and_all_together_preserves_both_reports(capsys, monkeypatch):
     extended = init(capsys, "--skills", "all")
     primary = init(capsys)
-    submit(extended, "memory")
-    submit(extended, "fundamentals")
-    findings = [
-        {
-            "method": name,
-            "status": "insufficient_evidence",
-            "claim": "No dated filing.",
-            "evidence_ids": [],
-            "counterargument": "The filing may support this case.",
-            "next_observation": "Obtain the filing.",
-        }
-        for name in run.VALUE_LENSES
-    ]
-    submit(extended, "value_reviewer", json.dumps({"findings": findings}), ext="json")
     drive(extended)
     drive(primary)
 
@@ -102,6 +133,19 @@ def test_finishing_primary_and_all_together_preserves_both_reports(capsys, monke
     assert not (second / "2_research/value_review.md").exists()
 
 
+def test_report_retains_the_revision_used_by_an_earlier_submission(capsys, monkeypatch):
+    directory = init(capsys, "--value-lenses", "duan,li-lu")
+    submit(directory, "fundamentals")
+    submit(directory, "memory")
+    submit(directory, "duan")
+    duan = published_skills.PUBLISHED_SKILLS["duan"]
+    later = replace(duan, revision="f" * 40)
+    monkeypatch.setitem(published_skills.PUBLISHED_SKILLS, "duan", later)
+    submit(directory, "li-lu")
+    report = run.load_state(directory)["value_review"]
+    assert duan.source_url in report and later.source_url not in report
+
+
 @pytest.mark.parametrize(
     "selection, message",
     [
@@ -120,10 +164,10 @@ def test_invalid_selection_fails_before_creating_a_run(capsys, isolated_config, 
 
 
 def test_selected_methods_reach_debate_risk_portfolio_and_report(capsys, monkeypatch):
-    directory = init(capsys, "--value-lenses", "graham,duan")
+    directory = init(capsys, "--value-lenses", "duan,buffett")
     run_args = ["--run", directory]
     settings = run.load_state(directory)["run"]
-    assert settings["skills"] == "all" and settings["value_lenses"] == ["duan", "graham"]
+    assert settings["skills"] == "all" and settings["value_lenses"] == ["buffett", "duan"]
     filing = (
         "# Balance Sheet for NVDA (annual), USD in millions\n"
         f"# SEC EDGAR facts filed on or before {TRADE_DATE}, at the values filed then\n\n"
@@ -135,36 +179,24 @@ def test_selected_methods_reach_debate_risk_portfolio_and_report(capsys, monkeyp
     )
     submit(directory, "fundamentals")
     submit(directory, "memory")
-    prompt = invoke(capsys, "run", "prompt", "value_reviewer", *run_args)
-    assert "fundamentals-1" in prompt and "Current Assets,20" in prompt
-    assert "Fundamentals body." in prompt
+    for lens in settings["value_lenses"]:
+        packet = invoke(capsys, "run", "prompt", lens, *run_args)
+        assert "fundamentals-1" in packet and "Current Assets,20" in packet
+        assert "Fundamentals body." in packet and TRADE_DATE in packet and "English" in packet
+        assert not (directory / "prompts" / f"{lens}.md").exists()
 
-    claim = "Reported current assets fall short of current liabilities."
-    findings = [
-        {
-            "method": "duan",
-            "status": "insufficient_evidence",
-            "claim": "The balance sheet gives no evidence on customer retention.",
-            "evidence_ids": [],
-            "counterargument": "High retention could still be present.",
-            "next_observation": "Read the dated customer cohort disclosure.",
-        },
-        {
-            "method": "graham",
-            "status": "assessed",
-            "claim": claim,
-            "evidence_ids": ["fundamentals-999"],
-            "counterargument": "An asset sale could improve recoveries.",
-            "next_observation": "Read the collateral and creditor priority note.",
-        },
-    ]
-    draft = directory / "drafts/value_reviewer.json"
-    args = ["run", "submit", "value_reviewer", *run_args, "--file", draft]
-    draft.write_text(json.dumps({"findings": findings}), encoding="utf-8")
-    assert "fundamentals-999" in invoke(capsys, *args, expected_code=2)
-    findings[1]["evidence_ids"] = ["fundamentals-1"]
-    draft.write_text(json.dumps({"findings": findings}), encoding="utf-8")
+    duan = "Customer retention remains unclear."
+    assert submit(directory, "duan", duan)["roles"] == ["buffett"]
+    draft = directory / "drafts/buffett.md"
+    args = ["run", "submit", "buffett", *run_args, "--file", draft]
+    draft.write_text("\n   ", encoding="utf-8")
+    assert "empty submission" in invoke(capsys, *args, expected_code=2)
+    buffett = "Cash available to owners remains uncertain."
+    native = f"\r\n# Owner earnings\r\n\r\n{buffett}\r\n".encode()
+    draft.write_bytes(native)
     assert json.loads(invoke(capsys, *args))["roles"] == ["bull"]
+    assert (directory / "outputs/buffett.md").read_bytes() == native
+    assert (directory / "outputs/duan.md").read_text() == duan
     for role in (
         "bull",
         "bear",
@@ -177,10 +209,15 @@ def test_selected_methods_reach_debate_risk_portfolio_and_report(capsys, monkeyp
     ):
         text = invoke(capsys, "run", "prompt", role, *run_args)
         if role not in ("research_manager", "trader"):
-            assert claim in text
+            assert buffett in text and duan in text
         submit(directory, role)
 
     result = json.loads(invoke(capsys, "run", "finish", *run_args))
     assert result["rating"] == "Overweight"
-    assert claim in (Path(result["report_dir"]) / "2_research/value_review.md").read_text()
-    assert "Value lenses: duan, graham" in Path(result["complete_report"]).read_text()
+    review = (Path(result["report_dir"]) / "2_research/value_review.md").read_text()
+    assert review.index(buffett) < review.index(duan)
+    assert all(
+        published_skills.PUBLISHED_SKILLS[lens].source_url in review
+        for lens in settings["value_lenses"]
+    )
+    assert "Value lenses: buffett, duan" in Path(result["complete_report"]).read_text()

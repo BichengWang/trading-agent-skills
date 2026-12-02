@@ -129,7 +129,9 @@ def test_tool_descriptions_are_the_tools_own_docstrings(capsys):
     assert first_line in listing
 
 
-def test_review_cites_only_successful_calls_from_the_selected_analysts(monkeypatch):
+def test_review_cites_only_successful_calls_from_the_selected_analysts(
+    monkeypatch, offline_skill_install
+):
     from ta_skills.value_evidence import review_sources
 
     directory = new_run(skills="all", analysts="fundamentals,news")
@@ -159,7 +161,9 @@ def test_review_cites_only_successful_calls_from_the_selected_analysts(monkeypat
     assert sources["fundamentals-1"]["params"] == {"freq": "annual", "as_of": TRADE_DATE}
 
 
-def test_parallel_and_late_results_cannot_displace_a_newer_or_submitted_source():
+def test_parallel_and_late_results_cannot_displace_a_newer_or_submitted_source(
+    offline_skill_install,
+):
     from ta_skills.value_evidence import record_evidence, review_sources
 
     state = run.load_state(new_run(skills="all"))
@@ -171,7 +175,7 @@ def test_parallel_and_late_results_cannot_displace_a_newer_or_submitted_source()
     assert list(review_sources(state)) == ["fundamentals-2"]
 
 
-def test_value_review_omits_empty_feeds_and_preserves_whole_source_figures():
+def test_value_review_omits_empty_feeds_and_preserves_whole_source_figures(offline_skill_install):
     from ta_skills.value_evidence import excerpt, record_evidence, review_sources
 
     state = run.load_state(new_run(skills="all"))
