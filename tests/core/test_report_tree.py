@@ -1,6 +1,8 @@
 """The report-tree writer behind ``ta run finish`` (#1037)."""
 
 import re
+from pathlib import Path
+from runpy import run_path
 
 import pytest
 
@@ -47,6 +49,37 @@ def test_write_report_tree_creates_files(tmp_path):
     complete = out.read_text()
     assert "Trading Analysis Report: AAPL" in complete
     assert "MKT" in complete and "PM DECISION\n**Price Target**: 120" in complete
+
+
+def test_value_review_leads_the_research_section_in_all_report_formats(tmp_path):
+    body = "## Maintenance capex\n\nThe filings do not separate growth and maintenance spending."
+    state = dict(_state(), value_review=body)
+    lenses = ["buffett", "li-lu"]
+    settings = report_settings({}, {"skills": "all", "value_lenses": lenses})
+    assert settings["value_lenses"] == lenses
+    assert settings["skills"] == "all"
+    assert settings["value_lenses"] is not lenses
+
+    markdown = write_report_tree(
+        state, "NVDA", tmp_path, settings=settings, normalize_headings=True
+    ).read_text()
+    assert (tmp_path / "2_research/value_review.md").read_text() == body
+    assert "- Skills: all\n- Value lenses: buffett, li-lu" in markdown
+    script = Path(__file__).resolve().parents[2] / "scripts/reassemble_complete_reports.py"
+    rebuilt = run_path(str(script))["reassemble"](tmp_path, "NVDA")
+    for report in [markdown, rebuilt]:
+        assert (
+            "## II. Research Team Decision\n\n### Value Reviewer\n#### Maintenance capex" in report
+        )
+        assert report.index("### Value Reviewer") < report.index("### Bull Researcher")
+
+    page = (tmp_path / "complete_report.html").read_text()
+    assert '<h3 id="s2-1">Value Reviewer</h3>\n<h4>Maintenance capex</h4>' in page
+    assert '<a href="#s2-1"><span class="bar"></span> <span class="label">Value Reviewer' in page
+    assert "<dt>Value lenses</dt>" in page
+    assert {"buffett", "li-lu", "all"} <= set(
+        re.findall(r'<span class="field">([^<]*)</span>', page)
+    )
 
 
 @pytest.mark.parametrize(

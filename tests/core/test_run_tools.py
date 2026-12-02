@@ -127,3 +127,57 @@ def test_tool_descriptions_are_the_tools_own_docstrings(capsys):
     listing = capsys.readouterr().out
     first_line = TOOLS["get_stock_data"].description.splitlines()[0]
     assert first_line in listing
+
+
+def test_review_cites_only_successful_calls_from_the_selected_analysts(monkeypatch):
+    from ta_skills.value_evidence import review_sources
+
+    directory = new_run(skills="all", analysts="fundamentals,news")
+    results = iter(
+        (
+            "Dated news article",
+            "start_date 'bad' is not a date; give it as YYYY-MM-DD",
+            "Error: timeout",
+            "# SEC EDGAR\nRevenue,123",
+            "Cash Flow data is withheld for this date.",
+            "NO_DATA_AVAILABLE: not covered",
+            "Other analyst's snapshot",
+        )
+    )
+    monkeypatch.setattr("ta_skills.tools.call_tool", lambda *a, **k: next(results))
+    window = {"start_date": "2025-03-15", "end_date": "2025-03-17"}
+    run.run_tool(directory, "get_news", "news", window)
+    run.run_tool(directory, "get_news", "news", {**window, "start_date": "bad"})
+    run.run_tool(directory, "get_news", "news", window)
+    for _ in range(3):
+        run.run_tool(directory, "get_cashflow", "fundamentals", {"freq": "annual"})
+    run.run_tool(directory, "get_verified_market_snapshot", "market", {})
+
+    sources = review_sources(run.load_state(directory))
+    assert set(sources) == {"news-1", "fundamentals-1"}
+    assert sources["news-1"]["params"] == {"start_date": "2025-03-12", "end_date": TRADE_DATE}
+    assert sources["fundamentals-1"]["params"] == {"freq": "annual", "as_of": TRADE_DATE}
+
+
+def test_parallel_and_late_results_cannot_displace_a_newer_or_submitted_source():
+    from ta_skills.value_evidence import record_evidence, review_sources
+
+    state = run.load_state(new_run(skills="all"))
+    args = {"freq": "annual"}
+    record_evidence(state, "fundamentals", 2, "get_cashflow", args, "second call")
+    record_evidence(state, "fundamentals", 1, "get_cashflow", args, "late first call")
+    state["run"]["done_roles"].append("fundamentals")
+    record_evidence(state, "fundamentals", 3, "get_cashflow", args, "after submission")
+    assert list(review_sources(state)) == ["fundamentals-2"]
+
+
+def test_value_review_omits_empty_feeds_and_preserves_whole_source_figures():
+    from ta_skills.value_evidence import excerpt, record_evidence, review_sources
+
+    state = run.load_state(new_run(skills="all"))
+    window = {"start_date": "2025-03-12", "end_date": TRADE_DATE}
+    record_evidence(state, "news", 1, "get_news", window, '{"items":"0","feed":[]}')
+    assert not review_sources(state)
+    line = "Income statement\nRevenue,153826000"
+    assert "Revenue" not in excerpt(line, 28)
+    assert "153826" not in excerpt("Total 153826000 dollars", 12)

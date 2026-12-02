@@ -4,13 +4,13 @@
 
 ## Relation to TradingAgents
 
-This is a port of the TradingAgents research logic (prompts, state transitions, data routing, report layout, memory log) from LangGraph to skills. Prompts are carried over verbatim; the LangGraph/LangChain stack and the LLM client layer are gone because the agent runtime now does the reasoning. Credit to the TradingAgents authors; both projects are Apache-2.0 (see `LICENSE`).
+This is a port of the TradingAgents research logic (prompts, state transitions, data routing, report layout, memory log) from LangGraph to skills. The primary roles retain the upstream prompts. The optional value reviewer uses original method instructions. The agent runtime handles reasoning. Credit to the TradingAgents authors; both projects are Apache-2.0 (see `LICENSE`).
 
 ## Architecture
 
 | layer | what | where |
 |---|---|---|
-| Skills | one orchestrator (`trading-research`) and 13 role skills (4 analysts, bull, bear, research manager, trader, 3 risk analysts, portfolio manager, decision reflection). Each role renders its prompt, reasons, and submits output. | `skills/*/SKILL.md`, prompt templates in `skills/*/prompt*.md` |
+| Skills | one orchestrator (`trading-research`), 13 primary roles (4 analysts, bull, bear, research manager, trader, 3 risk analysts, portfolio manager, decision reflection) and one optional value reviewer. Each role renders its prompt and submits its findings. | `skills/*/SKILL.md`, prompt templates in `skills/*/prompt*.md` |
 | `ta` CLI | deterministic Python: data tools, run state machine and routing, prompt rendering, output validation, report writing, memory log | `src/ta_skills` |
 | Subagents | Claude Code subagent per role (`sonnet` quick tier, `opus` deep tier) | `.claude/agents/` |
 
@@ -27,7 +27,7 @@ flowchart LR
   CLI --> REP[(report tree + memory log)]
 ```
 
-The orchestrator only loops `ta run next`: analysts and memory in parallel, then research debate, research manager, trader, risk debate, portfolio manager, one role at a time, then `ta run finish`. The CLI owns routing (debate budgets, speaker order), so agents cannot skip or reorder steps.
+The orchestrator loops over `ta run next`. Analysts and memory run in parallel. When selected, the value reviewer reads their analyst reports and dated evidence before the first bull argument. The research debate, research manager, trader, risk debate and portfolio manager then proceed one role at a time. The CLI owns routing and debate budgets.
 
 ### Run directory
 
@@ -63,15 +63,33 @@ Start the runtime in this repo and ask for a run:
 
 Orchestrator inputs: ticker (required), date (default today), analysts (default `market,sentiment,news,fundamentals`), depth (debate and risk rounds, default 1), language, portfolio file, model label.
 
+The default skill set is `primary`. Ask for “all skills” to add a single review covering all five value-investing methods. You can also name a subset, for example “Use trading-research on NVDA with the Buffett, Duan and Li Lu methods.” Include fundamentals when selecting analysts for a value review.
+
 ### Headless
 
 ```bash
 scripts/research.sh NVDA                                   # today, Claude Code, depth 1
 scripts/research.sh NVDA 2026-10-28 --runtime codex --depth 2
 scripts/research.sh 0700.HK --runtime omp
+scripts/research.sh NVDA --skills all                      # primary roles + all five methods
+scripts/research.sh NVDA --value-lenses buffett,duan,li-lu  # primary roles + selected methods
 ```
 
 The script runs the orchestrator through `claude -p` (permission mode `dontAsk`, tools allow-listed), `codex exec` (`workspace-write` sandbox with network, writable `~/.tradingagents` and `~/.codex`) or `omp -p`. If you move run or report dirs outside `~/.tradingagents` via env vars, grant the runtime write access to them.
+
+### Value-investing review
+
+Both `ta run init` and the launcher accept `--skills primary|all` and `--value-lenses CSV`. Giving a method list implies `all`. You can combine a list with explicit `--skills all`; explicit `--skills primary` conflicts with a list.
+
+| Method ID | Question for the research debate |
+|---|---|
+| `buffett` · 巴菲特 | How much cash can owners take out after sustaining the business? |
+| `duan` · 段永平 | What does a costly management decision reveal about why customers choose this business? |
+| `li-lu` · 李录 | What sequence of events could permanently impair per-share value? |
+| `munger` · 芒格 | Which incentives could cause the thesis to fail? |
+| `graham` · 格雷厄姆 | What could common shareholders recover after asset discounts and senior claims? |
+
+Each method returns an assessment, an evidence gap, or an explanation of why it does not apply. The report includes these findings in `2_research/value_review.md`. The portfolio manager sets the final rating and trading target.
 
 ### Driving the CLI by hand
 

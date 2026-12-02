@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -52,6 +53,8 @@ from ta_skills.schemas import (
     render_sentiment_report,
     render_trader_proposal,
 )
+from ta_skills.value_evidence import excerpt, record_evidence, review_sources, source_label
+from ta_skills.value_review import VALUE_LENSES, ValueReview, render_value_review, validate_review
 
 # --- roles ----------------------------------------------------------------------------------
 
@@ -61,6 +64,7 @@ RISK_ROLES = ("aggressive", "conservative", "neutral")
 ROLES = (
     *ANALYSTS,
     "memory",
+    "value_reviewer",
     *DEBATE_ROLES,
     "research_manager",
     "trader",
@@ -82,10 +86,18 @@ ROLE_SKILL = {
     "neutral": "neutral-risk-analyst",
     "portfolio_manager": "portfolio-manager",
     "memory": "decision-reflection",
+    "value_reviewer": "value-reviewer",
 }
 
 # Roles that do not run twice; ``done_roles`` records these. The debate speakers repeat.
-ONE_SHOT = (*ANALYSTS, "memory", "research_manager", "trader", "portfolio_manager")
+ONE_SHOT = (
+    *ANALYSTS,
+    "memory",
+    "value_reviewer",
+    "research_manager",
+    "trader",
+    "portfolio_manager",
+)
 
 # The tools each analyst is offered (the source ``TOOLS`` tuples); the sentiment analyst has none.
 ANALYST_TOOLS: dict[str, tuple[str, ...]] = {
@@ -112,6 +124,7 @@ REPORT_KEY = {
 # the prompt part (system / human) that ends with the generated JSON submission section;
 # it is always the last part of the rendered prompt.
 STRUCTURED: dict[str, tuple[type[BaseModel], str]] = {
+    "value_reviewer": (ValueReview, "system"),
     "sentiment": (SentimentReport, "human"),
     "research_manager": (ResearchPlan, "system"),
     "trader": (TraderProposal, "human"),
@@ -260,6 +273,22 @@ def parse_analysts(selection) -> list[str]:
     return selected
 
 
+def select_value_lenses(skills: str | None, value_lenses: str | None) -> list[str]:
+    """Resolve the run preset and an optional narrower set of investment methods."""
+    if skills not in (None, "primary", "all"):
+        raise RunError(f"unknown skills mode: {skills!r} (choose primary or all)")
+    if value_lenses is None:
+        return list(VALUE_LENSES) if skills == "all" else []
+    if skills == "primary":
+        raise RunError("--value-lenses requires all skills; omit --skills or use --skills all")
+    names = {name.strip().lower() for name in value_lenses.split(",")}
+    if "" in names or names.difference(VALUE_LENSES):
+        raise RunError(
+            f"invalid --value-lenses {value_lenses!r}; choose from {', '.join(VALUE_LENSES)}"
+        )
+    return [name for name in VALUE_LENSES if name in names]
+
+
 def _rounds(explicit: int | None, env_var: str, depth: int | None, configured: int) -> int:
     """One round count: an explicit flag, else the environment's value, else ``--depth``, else the config's.
 
@@ -291,6 +320,8 @@ def init_run(
     provider: str = "unspecified",
     deep_model: str = "unspecified",
     quick_model: str = "unspecified",
+    skills: str | None = None,
+    value_lenses: str | None = None,
 ) -> Path:
     """Create a run directory and its initial state; return the run directory."""
     from ta_skills.identity import detect_asset_type, resolve_instrument_identity
@@ -309,6 +340,9 @@ def init_run(
         raise RunError(f"asset type must be auto, stock or crypto, got {asset_type!r}")
     kind = detect_asset_type(symbol) if asset_type == "auto" else asset_type
     selected = parse_analysts(analysts)
+    lenses = select_value_lenses(skills, value_lenses)
+    if lenses and "fundamentals" not in selected:
+        raise RunError("value review requires the fundamentals analyst in --analysts")
     config = get_config()
     debate = _rounds(debate_rounds, DEBATE_ROUNDS_ENV, depth, config["max_debate_rounds"])
     risk = _rounds(risk_rounds, RISK_ROUNDS_ENV, depth, config["max_risk_discuss_rounds"])
@@ -330,6 +364,8 @@ def init_run(
     )
     state["run"] = {
         "selected_analysts": selected,
+        "skills": "all" if lenses else "primary",
+        "value_lenses": lenses,
         "max_debate_rounds": debate,
         "max_risk_discuss_rounds": risk,
         "max_tool_rounds": int(config["max_tool_rounds"]),
@@ -406,6 +442,8 @@ def next_phase(state: dict) -> tuple[str, list[str]]:
     pending = [r for r in (*run["selected_analysts"], "memory") if r not in done]
     if pending:
         return "analysts", pending
+    if run.get("value_lenses") and "value_reviewer" not in done:
+        return "value_review", ["value_reviewer"]
     if "research_manager" not in done:
         speaker = next_debate_speaker(state)
         if speaker == "research_manager":
@@ -471,6 +509,23 @@ def prompt_values(role: str, state: dict, run_dir=None) -> dict[str, str]:
     run = state["run"]
     language = get_language_instruction(run["output_language"])
     instrument = get_instrument_context_from_state(state)
+
+    if role == "value_reviewer":
+        reports = (
+            f"{name.title()} analyst\n{excerpt(state[REPORT_KEY[name]])}"
+            for name in run["selected_analysts"]
+        )
+        sources = (
+            f"{source_label(source)}\n{source['text']}" for source in review_sources(state).values()
+        )
+        return {
+            "instrument_context": instrument,
+            "current_date": state["trade_date"],
+            "language_instruction": language,
+            "methods": "\n\n".join(prompts.load_method(name) for name in run["value_lenses"]),
+            "analyst_reports": "\n\n".join(reports),
+            "evidence": "\n\n".join(sources) or "No usable tool sources were available.",
+        }
 
     if role in ("market", "news", "fundamentals"):
         spent = run["tool_calls"].get(role, 0) >= run["max_tool_rounds"]
@@ -597,9 +652,19 @@ def prompt_values(role: str, state: dict, run_dir=None) -> dict[str, str]:
 def render_role_prompt(role: str, state: dict, run_dir=None) -> str:
     """The full prompt for ``role``: system part, ``---HUMAN---``, human part (when it has one)."""
     system, human = prompts.render_skill(ROLE_SKILL[role], prompt_values(role, state, run_dir))
+    if role in (*DEBATE_ROLES, *RISK_ROLES, "portfolio_manager") and state.get("value_review"):
+        system += f"\n\n## Value-investing review\n\n{state['value_review']}"
     if role in STRUCTURED:
         schema, part = STRUCTURED[role]
         section = prompts.json_output_section(schema)
+        if role == "value_reviewer":
+            spec = schema.model_json_schema()
+            spec["$defs"]["ValueFinding"]["properties"]["method"]["enum"] = state["run"][
+                "value_lenses"
+            ]
+            section += "\n\nFull finding and calculation schema:\n" + json.dumps(
+                spec, ensure_ascii=False
+            )
         if part == "human" and human is not None:
             human = f"{human}\n\n{section}"
         else:
@@ -673,6 +738,7 @@ def _parse_structured(role: str, text: str) -> tuple[BaseModel, str]:
     except ValidationError as exc:
         raise ValueError(_validation_message(exc)) from exc
     render = {
+        "value_reviewer": render_value_review,
         "sentiment": render_sentiment_report,
         "research_manager": render_research_plan,
         "trader": render_trader_proposal,
@@ -759,6 +825,16 @@ def submit_role(run_dir, role: str, file=None) -> dict:
         try:
             if role in STRUCTURED:
                 obj, rendered = _parse_structured(role, text)
+                if role == "value_reviewer":
+                    sources = review_sources(state)
+                    validate_review(obj, state["run"]["value_lenses"], sources.keys())
+                    used_ids = obj.cited_ids()
+                    if used_ids:
+                        rendered += "\n\n#### Sources\n\n" + "\n".join(
+                            f"- {source_label(source)}"
+                            for ref, source in sources.items()
+                            if ref in used_ids
+                        )
             elif not rendered:
                 raise ValueError(f"{role}: expected report text, received an empty submission")
         except ValueError as exc:
@@ -775,6 +851,8 @@ def submit_role(run_dir, role: str, file=None) -> dict:
 
         if role in ANALYSTS:
             state[REPORT_KEY[role]] = rendered
+        elif role == "value_reviewer":
+            state["value_review"] = rendered
         elif role in DEBATE_ROLES:
             _apply_debate(state, role, rendered)
         elif role in RISK_ROLES:
@@ -955,6 +1033,8 @@ def run_tool(run_dir, name: str, role: str, params: dict[str, str]) -> str:
         if calls.get(role, 0) >= state["run"]["max_tool_rounds"]:
             return WRAP_UP
         calls[role] = calls.get(role, 0) + 1
+        call = calls[role]
+        review_enabled = bool(state["run"].get("value_lenses"))
         ticker, trade_date = state["company_of_interest"], state["trade_date"]
     try:
         output = call_tool(name, ticker, trade_date, **params)
@@ -963,7 +1043,13 @@ def run_tool(run_dir, name: str, role: str, params: dict[str, str]) -> str:
     log = Path(run_dir) / "tools" / f"{role}.log"
     with locked(log), open(log, "a", encoding="utf-8") as fh:
         args = ", ".join(f"{k}={v}" for k, v in params.items())
-        fh.write(f"[{datetime.now().isoformat(timespec='seconds')}] {name}({args})\n{output}\n\n")
+        ref = f"[{role}-{call}] " if review_enabled else ""
+        fh.write(
+            f"[{datetime.now().isoformat(timespec='seconds')}] {ref}{name}({args})\n{output}\n\n"
+        )
+    if review_enabled:
+        with update_state(run_dir) as state:
+            record_evidence(state, role, call, name, params, output)
     return output
 
 
@@ -986,6 +1072,7 @@ def _state_log(final_state: dict, settings: dict) -> dict:
         "sentiment_report": final_state["sentiment_report"],
         "news_report": final_state["news_report"],
         "fundamentals_report": final_state["fundamentals_report"],
+        **({"value_review": final_state["value_review"]} if "value_review" in final_state else {}),
         "investment_debate_state": {
             "bull_history": debate["bull_history"],
             "bear_history": debate["bear_history"],
@@ -1019,14 +1106,24 @@ def finish_run(run_dir, reports_dir=None, html: bool = True) -> dict:
     settings = report_settings(config, run)
 
     base = Path(reports_dir or config["reports_dir"]).expanduser()
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    name = f"{trade_date.replace('-', '')}_{_slug(run['model_label'])}_{stamp}"
-    report_dir = base / safe_ticker_component(ticker) / name
+    parent = base / safe_ticker_component(ticker)
+    prefix = f"{trade_date.replace('-', '')}_{_slug(run['model_label'])}_"
+    # A primary and an extended run may finish in the same second. Reserve a
+    # fresh directory using the timestamp format consumed by the site and ledger.
+    while True:
+        now = datetime.now()
+        report_dir = parent / (prefix + now.strftime("%Y%m%d_%H%M%S"))
+        try:
+            report_dir.mkdir(parents=True)
+            break
+        except FileExistsError:
+            time.sleep(1 - now.microsecond / 1_000_000)
     try:
         complete = write_report_tree(
             final_state, ticker, report_dir, settings=settings, html=html, normalize_headings=True
         )
     except MissingPriceTargetError as exc:
+        report_dir.rmdir()  # write_report_tree validates the decision before writing any files.
         raise RunError(str(exc)) from exc
 
     log_dir = (
@@ -1037,8 +1134,11 @@ def finish_run(run_dir, reports_dir=None, html: bool = True) -> dict:
     log_dir.mkdir(parents=True, exist_ok=True)
     entry = _state_log(final_state, settings)
     # Reports can be in any language and this file is read by a person.
-    (log_dir / f"full_states_log_{trade_date}.json").write_text(
-        json.dumps(entry, indent=4, ensure_ascii=False), encoding="utf-8"
+    replace_file(
+        log_dir / f"full_states_log_{trade_date}.json",
+        lambda path: Path(path).write_text(
+            json.dumps(entry, indent=4, ensure_ascii=False), encoding="utf-8"
+        ),
     )
 
     rating = run_rating(final_state)

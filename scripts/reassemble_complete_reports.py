@@ -31,6 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ta_skills.report_headings import transform  # noqa: E402
+from ta_skills.reporting import REPORT_SECTIONS  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
@@ -39,41 +40,9 @@ DOCS = ROOT / "docs"
 RUN_TS_RE = re.compile(r"_(?P<d>\d{8})_(?P<t>\d{6})$")
 
 # (section heading, [(stage file relative path, agent H3 label), ...]).
-# Order and labels match ``_SECTIONS`` in ta_skills/reporting.py.
 SECTIONS: list[tuple[str, list[tuple[str, str]]]] = [
-    (
-        "## I. Analyst Team Reports",
-        [
-            ("1_analysts/market.md", "Market Analyst"),
-            ("1_analysts/sentiment.md", "Sentiment Analyst"),
-            ("1_analysts/news.md", "News Analyst"),
-            ("1_analysts/fundamentals.md", "Fundamentals Analyst"),
-        ],
-    ),
-    (
-        "## II. Research Team Decision",
-        [
-            ("2_research/bull.md", "Bull Researcher"),
-            ("2_research/bear.md", "Bear Researcher"),
-            ("2_research/manager.md", "Research Manager"),
-        ],
-    ),
-    (
-        "## III. Trading Team Plan",
-        [("3_trading/trader.md", "Trader")],
-    ),
-    (
-        "## IV. Risk Management Team Decision",
-        [
-            ("4_risk/aggressive.md", "Aggressive Analyst"),
-            ("4_risk/conservative.md", "Conservative Analyst"),
-            ("4_risk/neutral.md", "Neutral Analyst"),
-        ],
-    ),
-    (
-        "## V. Portfolio Manager Decision",
-        [("5_portfolio/decision.md", "Portfolio Manager")],
-    ),
+    (f"## {heading}", [(f"{folder}/{filename}", label) for label, filename, _ in entries])
+    for heading, folder, entries in REPORT_SECTIONS
 ]
 
 

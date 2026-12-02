@@ -1,21 +1,25 @@
 #!/usr/bin/env bash
 # Headless trading-research run: drives the `trading-research` skill through one agent runtime.
-# Usage: scripts/research.sh TICKER [DATE] [--runtime claude|codex|omp] [--depth N]
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 TICKER [DATE] [--runtime claude|codex|omp] [--depth N]" >&2
+  echo "usage: $0 TICKER [DATE] [--runtime claude|codex|omp] [--depth N] [--skills primary|all] [--value-lenses CSV]" >&2
+  echo "value lenses: buffett,duan,li-lu,munger,graham" >&2
   exit 2
 }
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUNTIME=claude
 DEPTH=1
+SKILLS=""
+VALUE_LENSES=""
 POSITIONAL=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --runtime) [[ $# -ge 2 ]] || usage; RUNTIME="$2"; shift 2 ;;
     --depth) [[ $# -ge 2 ]] || usage; DEPTH="$2"; shift 2 ;;
+    --skills) [[ -n "${2:-}" ]] || usage; SKILLS="$2"; shift 2 ;;
+    --value-lenses) [[ -n "${2:-}" ]] || usage; VALUE_LENSES="$2"; shift 2 ;;
     -h|--help) usage ;;
     -*) echo "unknown option: $1" >&2; usage ;;
     *) POSITIONAL+=("$1"); shift ;;
@@ -28,16 +32,44 @@ DATE="${POSITIONAL[1]:-$(date +%F)}"
 [[ "$DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "DATE must be YYYY-MM-DD" >&2; exit 2; }
 
 command -v uv >/dev/null || { echo "uv is required (https://docs.astral.sh/uv/)" >&2; exit 1; }
+cd "$ROOT"
+# Validate user inputs before they reach the runtime prompt. The CLI owns the
+# accepted method names, their canonical order and the primary/all defaults.
+METHODS=$(uv run python - "$TICKER" "$SKILLS" "$VALUE_LENSES" <<'PY'
+import sys
+
+from ta_skills.data.symbols import safe_ticker_component
+from ta_skills.run import RunError, select_value_lenses
+
+ticker, skills, lenses = sys.argv[1:]
+try:
+    safe_ticker_component(ticker)
+    selected = select_value_lenses(skills or None, lenses or None)
+except (RunError, ValueError) as exc:
+    print(exc, file=sys.stderr)
+    sys.exit(2)
+print(",".join(selected))
+PY
+)
 command -v "$RUNTIME" >/dev/null || { echo "runtime CLI not found: $RUNTIME" >&2; exit 1; }
 
+selection=""
+if [[ -n "$METHODS" ]]; then
+  selection="Initialize the run with --skills all"
+  if [[ -n "$VALUE_LENSES" ]]; then
+    selection+=" --value-lenses $METHODS"
+  fi
+  selection+=". "
+elif [[ -n "$SKILLS" ]]; then
+  selection="Initialize the run with --skills primary. "
+fi
 PROMPT="Use the trading-research skill. Ticker: ${TICKER}. Date: ${DATE}. Depth: ${DEPTH}. \
-Run the full pipeline to completion and finish with the rating, price target and report path."
+${selection}Run the full pipeline to completion and finish with the rating, price target and report path."
 
 # Reports go to the repo's docs/ (the trading-research skill's finish step); run dirs,
 # results and the memory log live under ~/.tradingagents by default.
 DATA_HOME="$HOME/.tradingagents"
 mkdir -p "$DATA_HOME"
-cd "$ROOT"
 
 case "$RUNTIME" in
   claude)

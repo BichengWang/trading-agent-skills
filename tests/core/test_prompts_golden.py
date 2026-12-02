@@ -84,7 +84,7 @@ def test_prompts_match_source(scenario, role):
     assert _parts(role, state, run_dir) == entry["prompts"][role]
 
 
-@pytest.mark.parametrize("role", sorted(run.STRUCTURED))
+@pytest.mark.parametrize("role", sorted(set(run.STRUCTURED) & set(TEXT_ROLES)))
 def test_structured_roles_end_with_generated_json_section(scenario, role):
     entry, run_dir = scenario
     state = build_state(entry["state"])

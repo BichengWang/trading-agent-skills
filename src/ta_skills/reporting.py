@@ -17,7 +17,7 @@ def report_settings(config: dict, run: dict) -> dict:
 
     ``run`` is the ``run`` block of the run's ``state.json``.
     """
-    return {
+    settings = {
         "version": ta_skills.__version__,
         "llm_provider": run.get("provider"),
         "deep_think_llm": run.get("deep_model"),
@@ -29,6 +29,10 @@ def report_settings(config: dict, run: dict) -> dict:
         "data_vendors": dict(config.get("data_vendors") or {}),
         "tool_vendors": dict(config.get("tool_vendors") or {}),
     }
+    if run.get("skills") == "all":
+        settings["skills"] = "all"
+        settings["value_lenses"] = list(run["value_lenses"])
+    return settings
 
 
 def analyst_names(keys) -> list[str]:
@@ -61,6 +65,9 @@ def _header(ticker: str, final_state: dict, settings: dict | None) -> str:
             f"research debate rounds {s('max_debate_rounds', '?')}, "
             f"risk debate rounds {s('max_risk_discuss_rounds', '?')}"
         )
+        if s("skills") == "all":
+            lines.append("- Skills: all")
+            lines.append("- Value lenses: " + ", ".join(s("value_lenses") or []))
         vendors = {**(s("data_vendors") or {}), **(s("tool_vendors") or {})}
         if vendors:
             lines.append("- Data vendors: " + ", ".join(f"{k} {v}" for k, v in vendors.items()))
@@ -70,7 +77,7 @@ def _header(ticker: str, final_state: dict, settings: dict | None) -> str:
 
 
 # The report's sections in order: (heading, folder, [(agent, file, state path)]).
-_SECTIONS = (
+REPORT_SECTIONS = (
     (
         "I. Analyst Team Reports",
         "1_analysts",
@@ -85,6 +92,7 @@ _SECTIONS = (
         "II. Research Team Decision",
         "2_research",
         (
+            ("Value Reviewer", "value_review.md", ("value_review",)),
             ("Bull Researcher", "bull.md", ("investment_debate_state", "bull_history")),
             ("Bear Researcher", "bear.md", ("investment_debate_state", "bear_history")),
             ("Research Manager", "manager.md", ("investment_plan",)),
@@ -119,7 +127,7 @@ _SECTIONS = (
 def _report_parts(final_state: dict) -> list[tuple[str, str, list[tuple[str, str, str]]]]:
     """The sections with something to say: (heading, folder, [(agent, file, text)])."""
     parts = []
-    for heading, folder, agents in _SECTIONS:
+    for heading, folder, agents in REPORT_SECTIONS:
         written = []
         for agent, filename, path in agents:
             value = final_state
