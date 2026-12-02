@@ -24,28 +24,15 @@ from __future__ import annotations
 
 import re
 
+from ta_skills.reporting import REPORT_SECTIONS
+
 # H2 wrappers always start with a roman-numeral marker (``## I. …``).
 WRAPPER_H2 = re.compile(r"^## [IVX]+\. ")
 
 # H3 wrappers are the fixed agent labels emitted by
 # ``ta_skills/reporting.py``. Anything else at H3 inside a body region is
 # treated as agent-emitted content and demoted.
-WRAPPER_H3_LABELS = frozenset(
-    {
-        "Market Analyst",
-        "Sentiment Analyst",
-        "News Analyst",
-        "Fundamentals Analyst",
-        "Bull Researcher",
-        "Bear Researcher",
-        "Research Manager",
-        "Trader",
-        "Aggressive Analyst",
-        "Conservative Analyst",
-        "Neutral Analyst",
-        "Portfolio Manager",
-    }
-)
+WRAPPER_H3_LABELS = frozenset(label for _, _, entries in REPORT_SECTIONS for label, _, _ in entries)
 
 HEADING = re.compile(r"^(#{1,6}) (.*?)\s*$")
 

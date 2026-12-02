@@ -240,6 +240,9 @@ def _run_details(final_state: dict, settings: dict | None) -> list[tuple[str, st
                 (f"{tier.capitalize()} model", _fields([provider, s(f"{tier}_think_llm", "?")]))
             )
         details.append(("Analysts", _fields(analyst_names(s("analysts")))))
+        if s("skills") == "all":
+            details.append(("Skills", _fields(["all"])))
+            details.append(("Value lenses", _fields(s("value_lenses") or [])))
         details.append(
             (
                 "Debate rounds",

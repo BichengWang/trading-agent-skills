@@ -35,6 +35,8 @@ def _cmd_init(args) -> None:
         provider=args.provider,
         deep_model=args.deep_model,
         quick_model=args.quick_model,
+        skills=args.skills,
+        value_lenses=args.value_lenses,
     )
     print(run_dir)
 
@@ -228,6 +230,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = run_sub.add_parser("init", help="create a run directory; prints its path")
     p.add_argument("--ticker", required=True)
     p.add_argument("--date", required=True, help="analysis date, YYYY-MM-DD, not in the future")
+    p.add_argument(
+        "--skills",
+        choices=("primary", "all"),
+        help="run the primary pipeline (default), or add the value-investing review",
+    )
+    p.add_argument(
+        "--value-lenses",
+        metavar="NAMES",
+        help=f"select value-review methods ({', '.join(run.VALUE_LENSES)}); implies --skills all",
+    )
     p.add_argument(
         "--analysts",
         default="market,sentiment,news,fundamentals",

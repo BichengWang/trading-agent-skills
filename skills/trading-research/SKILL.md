@@ -14,12 +14,16 @@ Runs the TradingAgents pipeline as a team of role subagents. You only sequence t
 | ticker | required | `--ticker` |
 | date | today (`YYYY-MM-DD`, not in the future) | `--date` |
 | analysts | `market,sentiment,news,fundamentals` | `--analysts` |
+| skills | `primary` (existing research roles) | `--skills all` adds a single value reviewer with Buffett, Duan Yongping, Li Lu, Munger and Graham methods |
+| value methods | all five when `--skills all` is used | `--value-lenses buffett,duan,li-lu` selects a subset and implies `all`; explicit `primary` conflicts |
 | depth | 1 | `--depth` (debate rounds and risk rounds) |
 | language | English | `--language` |
 | portfolio file | none | `--portfolio FILE` |
 | model label | name of the model you run on | `--model-label` (also `--provider`, `--deep-model`, `--quick-model` if known) |
 
 Ask only for the ticker if it is missing; use defaults for the rest.
+
+The value review requires the fundamentals analyst. Preserve explicit analyst selections and surface a conflicting request. When a subset of value methods is requested, pass the list to init with `--value-lenses`.
 
 ## Pipeline
 
@@ -29,7 +33,9 @@ flowchart TD
   subgraph A[analysts phase: parallel]
     M[market] & S[sentiment] & N[news] & F[fundamentals] & R[memory]
   end
-  A --> D1
+  A -->|primary| D1
+  A -->|all| V[value_reviewer]
+  V --> D1
   subgraph D1[research debate: sequential]
     BU[bull] --> BE[bear] --> BU2[bull ...]
   end
@@ -45,7 +51,7 @@ flowchart TD
 
 ## Procedure
 
-1. `uv run ta run init --ticker T --date D [--analysts ...] [--depth N] [--language L] [--portfolio FILE] [--model-label L]`. It prints the run directory: call it `RUN` (absolute path).
+1. `uv run ta run init --ticker T --date D [--analysts ...] [--skills primary|all] [--value-lenses CSV] [--depth N] [--language L] [--portfolio FILE] [--model-label L]`. It prints the run directory: call it `RUN` (absolute path).
 2. Loop: `uv run ta run next --run RUN` prints `{"phase": ..., "roles": [...]}`.
    - `done`: leave the loop.
    - otherwise spawn one subagent per listed role (see "Spawning"), wait until all of them finish, then call `next` again. `next` is the only source of truth for what runs; never decide the order yourself.
@@ -55,7 +61,7 @@ flowchart TD
 
 ## Spawning
 
-Role to skill: market=`market-analyst`, sentiment=`sentiment-analyst`, news=`news-analyst`, fundamentals=`fundamentals-analyst`, bull=`bull-researcher`, bear=`bear-researcher`, research_manager=`research-manager`, trader=`trader`, aggressive=`aggressive-risk-analyst`, conservative=`conservative-risk-analyst`, neutral=`neutral-risk-analyst`, portfolio_manager=`portfolio-manager`, memory=`decision-reflection`.
+Role to skill: market=`market-analyst`, sentiment=`sentiment-analyst`, news=`news-analyst`, fundamentals=`fundamentals-analyst`, value_reviewer=`value-reviewer`, bull=`bull-researcher`, bear=`bear-researcher`, research_manager=`research-manager`, trader=`trader`, aggressive=`aggressive-risk-analyst`, conservative=`conservative-risk-analyst`, neutral=`neutral-risk-analyst`, portfolio_manager=`portfolio-manager`, memory=`decision-reflection`.
 
 Tier: `research_manager` and `portfolio_manager` are deep; every other role is quick.
 
