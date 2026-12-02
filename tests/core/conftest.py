@@ -33,3 +33,25 @@ def offline(monkeypatch):
     monkeypatch.setattr(
         "ta_skills.sentiment_sources.build_sentiment_inputs", lambda *a, **k: SENTIMENT_INPUTS
     )
+
+
+@pytest.fixture
+def offline_skill_install(tmp_path, monkeypatch):
+    """Exercise real routing without network access or changes to the installed skill cache."""
+    from ta_skills import published_skills
+
+    requests = []
+
+    def skill_path(name):
+        return tmp_path / "published" / name / "SKILL.md"
+
+    def ensure(names):
+        requests.append(tuple(names))
+        for name in names:
+            path = skill_path(name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"# {name} test fixture\n", encoding="utf-8")
+
+    monkeypatch.setattr(published_skills, "ensure_skills", ensure)
+    monkeypatch.setattr(published_skills, "skill_path", skill_path)
+    return requests

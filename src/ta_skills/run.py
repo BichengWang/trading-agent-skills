@@ -23,7 +23,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ValidationError
 
-from ta_skills import prompts
+from ta_skills import prompts, published_skills
 from ta_skills.config import get_config
 from ta_skills.context import (
     TOOLS_SPENT,
@@ -54,17 +54,17 @@ from ta_skills.schemas import (
     render_trader_proposal,
 )
 from ta_skills.value_evidence import excerpt, record_evidence, review_sources, source_label
-from ta_skills.value_review import VALUE_LENSES, ValueReview, render_value_review, validate_review
 
 # --- roles ----------------------------------------------------------------------------------
 
 ANALYSTS = ("market", "sentiment", "news", "fundamentals")
 DEBATE_ROLES = ("bull", "bear")
 RISK_ROLES = ("aggressive", "conservative", "neutral")
+VALUE_LENSES = tuple(published_skills.PUBLISHED_SKILLS)
 ROLES = (
     *ANALYSTS,
     "memory",
-    "value_reviewer",
+    *VALUE_LENSES,
     *DEBATE_ROLES,
     "research_manager",
     "trader",
@@ -86,14 +86,13 @@ ROLE_SKILL = {
     "neutral": "neutral-risk-analyst",
     "portfolio_manager": "portfolio-manager",
     "memory": "decision-reflection",
-    "value_reviewer": "value-reviewer",
 }
 
 # Roles that do not run twice; ``done_roles`` records these. The debate speakers repeat.
 ONE_SHOT = (
     *ANALYSTS,
     "memory",
-    "value_reviewer",
+    *VALUE_LENSES,
     "research_manager",
     "trader",
     "portfolio_manager",
@@ -124,7 +123,6 @@ REPORT_KEY = {
 # the prompt part (system / human) that ends with the generated JSON submission section;
 # it is always the last part of the rendered prompt.
 STRUCTURED: dict[str, tuple[type[BaseModel], str]] = {
-    "value_reviewer": (ValueReview, "system"),
     "sentiment": (SentimentReport, "human"),
     "research_manager": (ResearchPlan, "system"),
     "trader": (TraderProposal, "human"),
@@ -176,7 +174,21 @@ def load_state(run_dir) -> dict:
     path = state_path(run_dir)
     if not path.is_file():
         raise RunError(f"not a run directory (no state.json): {run_dir}")
-    return json.loads(path.read_text(encoding="utf-8"))
+    state = json.loads(path.read_text(encoding="utf-8"))
+    _migrate_unfinished_value_review(state)
+    return state
+
+
+def _migrate_unfinished_value_review(state: dict) -> None:
+    """Resume an old combined review using the published skills that still exist."""
+    run = state["run"]
+    selected = run.get("value_lenses", [])
+    if "value_reviewer" in run["done_roles"] or all(name in VALUE_LENSES for name in selected):
+        return
+    run["legacy_value_lenses"] = selected
+    run["value_lenses"] = [name for name in VALUE_LENSES if name in selected]
+    if not run["value_lenses"]:
+        run["skills"] = "primary"
 
 
 def _write_state(run_dir, state: dict) -> None:
@@ -191,7 +203,7 @@ def update_state(run_dir) -> Iterator[dict]:
     if not path.is_file():
         raise RunError(f"not a run directory (no state.json): {run_dir}")
     with locked(path):
-        state = json.loads(path.read_text(encoding="utf-8"))
+        state = load_state(run_dir)
         yield state
         _write_state(run_dir, state)
 
@@ -354,6 +366,8 @@ def init_run(
         except ValueError as exc:
             raise RunError(str(exc)) from exc
 
+    if lenses:
+        published_skills.ensure_skills(lenses)
     identity = resolve_instrument_identity(symbol, kind, trade_date)
     state = _initial_state(
         symbol,
@@ -442,8 +456,10 @@ def next_phase(state: dict) -> tuple[str, list[str]]:
     pending = [r for r in (*run["selected_analysts"], "memory") if r not in done]
     if pending:
         return "analysts", pending
-    if run.get("value_lenses") and "value_reviewer" not in done:
-        return "value_review", ["value_reviewer"]
+    if "value_reviewer" not in done:  # Older runs may already have a completed combined review.
+        lenses = [r for r in VALUE_LENSES if r in run.get("value_lenses", []) and r not in done]
+        if lenses:
+            return "value_review", lenses
     if "research_manager" not in done:
         speaker = next_debate_speaker(state)
         if speaker == "research_manager":
@@ -509,23 +525,6 @@ def prompt_values(role: str, state: dict, run_dir=None) -> dict[str, str]:
     run = state["run"]
     language = get_language_instruction(run["output_language"])
     instrument = get_instrument_context_from_state(state)
-
-    if role == "value_reviewer":
-        reports = (
-            f"{name.title()} analyst\n{excerpt(state[REPORT_KEY[name]])}"
-            for name in run["selected_analysts"]
-        )
-        sources = (
-            f"{source_label(source)}\n{source['text']}" for source in review_sources(state).values()
-        )
-        return {
-            "instrument_context": instrument,
-            "current_date": state["trade_date"],
-            "language_instruction": language,
-            "methods": "\n\n".join(prompts.load_method(name) for name in run["value_lenses"]),
-            "analyst_reports": "\n\n".join(reports),
-            "evidence": "\n\n".join(sources) or "No usable tool sources were available.",
-        }
 
     if role in ("market", "news", "fundamentals"):
         spent = run["tool_calls"].get(role, 0) >= run["max_tool_rounds"]
@@ -649,22 +648,39 @@ def prompt_values(role: str, state: dict, run_dir=None) -> dict[str, str]:
     raise RunError(f"role {role!r} has no prompt")
 
 
+def _value_inputs(state: dict) -> str:
+    """The dated research packet shared by the independently run published skills."""
+    run = state["run"]
+    reports = [
+        f"### {name.title()} analyst\n\n{excerpt(state[REPORT_KEY[name]])}"
+        for name in run["selected_analysts"]
+    ]
+    evidence = [
+        f"{source_label(source)}\n{source['text']}" for source in review_sources(state).values()
+    ]
+    return "\n\n".join(
+        [
+            f"# {state['company_of_interest']} research as of {state['trade_date']}",
+            f"Output language: {run['output_language']}",
+            get_instrument_context_from_state(state),
+            "## Analyst reports",
+            *reports,
+            "## Dated evidence",
+            *(evidence or ["No usable tool sources were available."]),
+        ]
+    )
+
+
 def render_role_prompt(role: str, state: dict, run_dir=None) -> str:
-    """The full prompt for ``role``: system part, ``---HUMAN---``, human part (when it has one)."""
+    """The local role's prompt, or the input packet for an installed published skill."""
+    if role in VALUE_LENSES:
+        return _value_inputs(state)
     system, human = prompts.render_skill(ROLE_SKILL[role], prompt_values(role, state, run_dir))
     if role in (*DEBATE_ROLES, *RISK_ROLES, "portfolio_manager") and state.get("value_review"):
         system += f"\n\n## Value-investing review\n\n{state['value_review']}"
     if role in STRUCTURED:
         schema, part = STRUCTURED[role]
         section = prompts.json_output_section(schema)
-        if role == "value_reviewer":
-            spec = schema.model_json_schema()
-            spec["$defs"]["ValueFinding"]["properties"]["method"]["enum"] = state["run"][
-                "value_lenses"
-            ]
-            section += "\n\nFull finding and calculation schema:\n" + json.dumps(
-                spec, ensure_ascii=False
-            )
         if part == "human" and human is not None:
             human = f"{human}\n\n{section}"
         else:
@@ -677,13 +693,16 @@ def role_label(role: str, turn: int | None) -> str:
 
 
 def prompt_for(run_dir, role: str) -> str:
-    """Render ``role``'s prompt at its current turn, save it under ``prompts/`` and return it."""
+    """Return the role input, saving a prompt only for roles that own a local template."""
     state = load_state(run_dir)
     if role == "memory":
         raise RunError(
             "the memory role's prompts come from `ta memory due`, one per pending decision"
         )
     _require_runnable(state, role)
+    if role in VALUE_LENSES:
+        published_skills.ensure_skills([role])
+        return _value_inputs(state)
     text = render_role_prompt(role, state, run_dir)
     path = Path(run_dir) / "prompts" / f"{role_label(role, turn_of(state, role))}.md"
     path.write_text(text, encoding="utf-8")
@@ -693,9 +712,10 @@ def prompt_for(run_dir, role: str) -> str:
 # --- submit -----------------------------------------------------------------------------------
 
 
-def _read_submission(path) -> str:
+def _read_submission(path, *, verbatim=False) -> str:
     try:
-        return Path(path).read_text(encoding="utf-8")
+        with Path(path).open(encoding="utf-8", newline="" if verbatim else None) as file:
+            return file.read()
     except OSError as exc:
         raise RunError(f"cannot read submission file {path}: {exc}") from exc
 
@@ -738,7 +758,6 @@ def _parse_structured(role: str, text: str) -> tuple[BaseModel, str]:
     except ValidationError as exc:
         raise ValueError(_validation_message(exc)) from exc
     render = {
-        "value_reviewer": render_value_review,
         "sentiment": render_sentiment_report,
         "research_manager": render_research_plan,
         "trader": render_trader_proposal,
@@ -809,13 +828,24 @@ def _apply_portfolio_manager(state: dict, decision: str, rating: str) -> None:
     state["final_rating"] = rating
 
 
+def _assemble_value_review(output_dir: Path, lenses: list[str], source_urls: dict[str, str]) -> str:
+    sections = []
+    for lens in lenses:
+        skill = published_skills.PUBLISHED_SKILLS[lens]
+        review = _read_submission(output_dir / f"{lens}.md", verbatim=True)
+        url = source_urls.get(lens, skill.source_url)
+        sections.append(f"#### [{skill.name}]({url})\n\n{review}")
+    return "\n\n".join(sections)
+
+
 def submit_role(run_dir, role: str, file=None) -> dict:
     """Validate and apply ``role``'s submission, mark it done, and return what was accepted."""
     if role == "memory":
         return submit_memory(run_dir)
     if file is None:
         raise RunError(f"submit {role} needs --file PATH")
-    text = _read_submission(file)
+    published = role in VALUE_LENSES
+    text = _read_submission(file, verbatim=published)
     with update_state(run_dir) as state:
         _require_runnable(state, role)
         turn = turn_of(state, role)
@@ -825,16 +855,6 @@ def submit_role(run_dir, role: str, file=None) -> dict:
         try:
             if role in STRUCTURED:
                 obj, rendered = _parse_structured(role, text)
-                if role == "value_reviewer":
-                    sources = review_sources(state)
-                    validate_review(obj, state["run"]["value_lenses"], sources.keys())
-                    used_ids = obj.cited_ids()
-                    if used_ids:
-                        rendered += "\n\n#### Sources\n\n" + "\n".join(
-                            f"- {source_label(source)}"
-                            for ref, source in sources.items()
-                            if ref in used_ids
-                        )
             elif not rendered:
                 raise ValueError(f"{role}: expected report text, received an empty submission")
         except ValueError as exc:
@@ -847,12 +867,13 @@ def submit_role(run_dir, role: str, file=None) -> dict:
         label = role_label(role, turn)
         if role in STRUCTURED:
             (out / f"{label}.json").write_text(text, encoding="utf-8")
-        (out / f"{label}.md").write_text(rendered, encoding="utf-8")
+        if published:
+            (out / f"{label}.md").write_bytes(text.encode("utf-8"))
+        else:
+            (out / f"{label}.md").write_text(rendered, encoding="utf-8")
 
         if role in ANALYSTS:
             state[REPORT_KEY[role]] = rendered
-        elif role == "value_reviewer":
-            state["value_review"] = rendered
         elif role in DEBATE_ROLES:
             _apply_debate(state, role, rendered)
         elif role in RISK_ROLES:
@@ -866,6 +887,12 @@ def submit_role(run_dir, role: str, file=None) -> dict:
         state["run"]["submit_failures"].pop(role, None)
         if role in ONE_SHOT:
             state["run"]["done_roles"].append(role)
+        if published:
+            selected = state["run"]["value_lenses"]
+            sources = state["run"].setdefault("value_sources", {})
+            sources[role] = published_skills.PUBLISHED_SKILLS[role].source_url
+            if set(selected).issubset(state["run"]["done_roles"]):
+                state["value_review"] = _assemble_value_review(out, selected, sources)
         phase, roles = next_phase(state)
     return {"role": role, "accepted": True, "phase": phase, "roles": roles}
 

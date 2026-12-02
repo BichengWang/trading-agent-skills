@@ -92,7 +92,7 @@ REPORT_SECTIONS = (
         "II. Research Team Decision",
         "2_research",
         (
-            ("Value Reviewer", "value_review.md", ("value_review",)),
+            ("Value-Investing Research", "value_review.md", ("value_review",)),
             ("Bull Researcher", "bull.md", ("investment_debate_state", "bull_history")),
             ("Bear Researcher", "bear.md", ("investment_debate_state", "bear_history")),
             ("Research Manager", "manager.md", ("investment_plan",)),

@@ -32,7 +32,10 @@ WRAPPER_H2 = re.compile(r"^## [IVX]+\. ")
 # H3 wrappers are the fixed agent labels emitted by
 # ``ta_skills/reporting.py``. Anything else at H3 inside a body region is
 # treated as agent-emitted content and demoted.
-WRAPPER_H3_LABELS = frozenset(label for _, _, entries in REPORT_SECTIONS for label, _, _ in entries)
+# Older report trees used "Value Reviewer" for the combined investment review.
+WRAPPER_H3_LABELS = frozenset(
+    label for _, _, entries in REPORT_SECTIONS for label, _, _ in entries
+) | {"Value Reviewer"}
 
 HEADING = re.compile(r"^(#{1,6}) (.*?)\s*$")
 

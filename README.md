@@ -4,15 +4,15 @@
 
 ## Relation to TradingAgents
 
-This is a port of the TradingAgents research logic (prompts, state transitions, data routing, report layout, memory log) from LangGraph to skills. The primary roles retain the upstream prompts. The optional value reviewer uses original method instructions. The agent runtime handles reasoning. Credit to the TradingAgents authors; both projects are Apache-2.0 (see `LICENSE`).
+This is a port of the TradingAgents research logic (prompts, state transitions, data routing, report layout, memory log) from LangGraph to skills. The primary roles retain the upstream prompts. Optional hooks invoke published value-investing skills from pinned GitHub revisions. The agent runtime handles reasoning. Credit to the TradingAgents authors; both projects are Apache-2.0 (see `LICENSE`).
 
 ## Architecture
 
 | layer | what | where |
 |---|---|---|
-| Skills | one orchestrator (`trading-research`), 13 primary roles (4 analysts, bull, bear, research manager, trader, 3 risk analysts, portfolio manager, decision reflection) and one optional value reviewer. Each role renders its prompt and submits its findings. | `skills/*/SKILL.md`, prompt templates in `skills/*/prompt*.md` |
+| Skills | one orchestrator (`trading-research`) and 13 primary roles, plus three optional published investment skills | `skills/*/SKILL.md`, primary role templates in `skills/*/prompt*.md` |
 | `ta` CLI | deterministic Python: data tools, run state machine and routing, prompt rendering, output validation, report writing, memory log | `src/ta_skills` |
-| Subagents | Claude Code subagent per role (`sonnet` quick tier, `opus` deep tier) | `.claude/agents/` |
+| Workers | Claude Code definitions for primary roles and runtime CLI hooks for published investment skills | `.claude/agents/`, `src/ta_skills/skill_hooks.py` |
 
 `.claude/skills` and `.agents/skills` are symlinks to `skills/`, so Claude Code, omp and Codex find the same skills.
 
@@ -20,6 +20,8 @@ This is a port of the TradingAgents research logic (prompts, state transitions, 
 flowchart LR
   O[trading-research skill] -- ta run init / next / finish --> CLI[ta CLI]
   O -- spawns --> R[role subagent]
+  O -- ta run invoke --> P[published investment skill]
+  P -- native Markdown --> CLI
   R -- ta run prompt --> CLI
   R -- ta tool --> CLI
   R -- ta run submit --> CLI
@@ -27,7 +29,7 @@ flowchart LR
   CLI --> REP[(report tree + memory log)]
 ```
 
-The orchestrator loops over `ta run next`. Analysts and memory run in parallel. When selected, the value reviewer reads their analyst reports and dated evidence before the first bull argument. The research debate, research manager, trader, risk debate and portfolio manager then proceed one role at a time. The CLI owns routing and debate budgets.
+The orchestrator loops over `ta run next`. Analysts and memory run in parallel. Each selected value-investing skill then receives the analyst reports and dated evidence in its own worker. These workers run in parallel before the first bull argument. The research debate, research manager, trader, risk debate and portfolio manager then proceed one role at a time.
 
 ### Run directory
 
@@ -57,13 +59,13 @@ Plus at least one agent runtime: [Claude Code](https://claude.com/claude-code), 
 
 Start the runtime in this repo and ask for a run:
 
-- Claude Code: `claude`, then "Use the trading-research skill on NVDA for 2026-10-28, depth 2". Role subagents come from `.claude/agents`.
+- Claude Code: `claude`, then "Use the trading-research skill on NVDA for 2026-10-28, depth 2". Primary role subagents come from `.claude/agents`.
 - omp: `omp` in the repo, same request; the orchestrator launches one `omp -p` per role (`openai-codex/gpt-6.1-sol`, thinking `low` quick, `high` deep).
 - Codex: `codex` in the repo, same request; the orchestrator launches one `codex exec` per role (`gpt-6-luna` quick, `gpt-6.1-sol` deep).
 
 Orchestrator inputs: ticker (required), date (default today), analysts (default `market,sentiment,news,fundamentals`), depth (debate and risk rounds, default 1), language, portfolio file, model label.
 
-The default skill set is `primary`. Ask for “all skills” to add a single review covering all five value-investing methods. You can also name a subset, for example “Use trading-research on NVDA with the Buffett, Duan and Li Lu methods.” Include fundamentals when selecting analysts for a value review.
+The default skill set is `primary`. Ask for “all skills” to add the three published packages. You can also name a subset, for example “Use trading-research on NVDA with the Buffett and Li Lu skills.” Include fundamentals when selecting analysts for a value review.
 
 ### Headless
 
@@ -71,25 +73,36 @@ The default skill set is `primary`. Ask for “all skills” to add a single rev
 scripts/research.sh NVDA                                   # today, Claude Code, depth 1
 scripts/research.sh NVDA 2026-10-28 --runtime codex --depth 2
 scripts/research.sh 0700.HK --runtime omp
-scripts/research.sh NVDA --skills all                      # primary roles + all five methods
-scripts/research.sh NVDA --value-lenses buffett,duan,li-lu  # primary roles + selected methods
+scripts/research.sh NVDA --skills all                    # primary roles + three published skills
+scripts/research.sh NVDA --value-lenses buffett,li-lu    # primary roles + two published skills
 ```
 
 The script runs the orchestrator through `claude -p` (permission mode `dontAsk`, tools allow-listed), `codex exec` (`workspace-write` sandbox with network, writable `~/.tradingagents` and `~/.codex`) or `omp -p`. If you move run or report dirs outside `~/.tradingagents` via env vars, grant the runtime write access to them.
 
 ### Value-investing review
 
-Both `ta run init` and the launcher accept `--skills primary|all` and `--value-lenses CSV`. Giving a method list implies `all`. You can combine a list with explicit `--skills all`; explicit `--skills primary` conflicts with a list.
+Both `ta run init` and the launcher accept `--skills primary|all` and `--value-lenses CSV`. Giving a list implies `all`. You can also pass a list with explicit `--skills all`. Explicit `--skills primary` conflicts with a list.
 
-| Method ID | Question for the research debate |
-|---|---|
-| `buffett` · 巴菲特 | How much cash can owners take out after sustaining the business? |
-| `duan` · 段永平 | What does a costly management decision reveal about why customers choose this business? |
-| `li-lu` · 李录 | What sequence of events could permanently impair per-share value? |
-| `munger` · 芒格 | Which incentives could cause the thesis to fail? |
-| `graham` · 格雷厄姆 | What could common shareholders recover after asset discounts and senior claims? |
+| Role ID | Published skill | Focus |
+|---|---|---|
+| `buffett` · 巴菲特 | [buffett-investment-framework](https://github.com/finterm-ai/investment-skills/tree/7235d3411601036cc79137fa0aec0d587f2c8e19/skills/buffett-investment-framework) | Business economics, owner earnings, valuation and margin of safety |
+| `duan` · 段永平 | [culture-judger](https://github.com/kangarooking/duan-yongping-skill/tree/4498bed1e6e161a00de3c2adf37f42901d0da50c/business-logic/culture-judger) | Management conduct, integrity and customer orientation |
+| `li-lu` · 李录 | [li-lu-value](https://github.com/questflowai/investorskills/tree/2844d7809a73c01e769c8c1c7ae8189788db4d9e/skills/li-lu-value) | Circle of competence, downside protection and long-term compounding |
 
-Each method returns an assessment, an evidence gap, or an explanation of why it does not apply. The report includes these findings in `2_research/value_review.md`. The portfolio manager sets the final rating and trading target.
+`ta run init` downloads the selected revisions into `skills/.published/`, verifies their checksums and exposes them through gitignored links at `skills/<published-name>/`. A verified install works offline. The headless launcher installs the packages before the runtime starts so it can discover them immediately. You can also install them before starting an interactive session.
+
+```bash
+uv run ta skills install                                # install all three
+uv run ta skills install --value-lenses duan,li-lu       # install just the selected packages
+```
+
+During the value review, `ta run next` returns each pending role with its published skill name, installed entry point and pinned revision. The orchestrator calls `ta run invoke` once per listed role, in parallel. This command passes the dated packet to the published skill, captures its native answer and submits it. For example, when `duan` is pending:
+
+```bash
+uv run ta run invoke duan --run "$RUN" --runtime codex
+```
+
+Read a worker's input with `uv run ta run prompt duan --run "$RUN"`. Accepted outputs live at `RUN/outputs/<role>.md`, and `2_research/value_review.md` brings them together for readers. The portfolio manager sets the final rating and trading target.
 
 ### Driving the CLI by hand
 

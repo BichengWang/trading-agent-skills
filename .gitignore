@@ -18,3 +18,9 @@ docs/archive/
 
 # MkDocs build output
 _site/
+
+# Pinned upstream skills installed locally by the ta CLI.
+/skills/.published/
+/skills/buffett-investment-framework
+/skills/culture-judger
+/skills/li-lu-value

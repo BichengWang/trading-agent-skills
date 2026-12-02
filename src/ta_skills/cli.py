@@ -10,7 +10,7 @@ import argparse
 import json
 import sys
 
-from ta_skills import __version__, run
+from ta_skills import __version__, published_skills, run
 
 
 def _print_json(value) -> None:
@@ -43,7 +43,35 @@ def _cmd_init(args) -> None:
 
 def _cmd_next(args) -> None:
     phase, roles = run.next_phase(run.load_state(args.run))
-    _print_json({"phase": phase, "roles": roles})
+    result = {"phase": phase, "roles": roles}
+    if phase == "value_review":
+        result["hooks"] = _installed_hooks(roles)
+    _print_json(result)
+
+
+def _installed_hooks(roles: list[str]) -> dict[str, dict]:
+    published_skills.ensure_skills(roles)
+    hooks = {}
+    for role in roles:
+        spec = published_skills.PUBLISHED_SKILLS[role]
+        hooks[role] = {
+            "skill": spec.name,
+            "path": str(published_skills.skill_path(role)),
+            "repository": spec.repo,
+            "revision": spec.revision,
+            "source_path": spec.path,
+        }
+    return hooks
+
+
+def _cmd_install(args) -> None:
+    _print_json(_installed_hooks(run.select_value_lenses("all", args.value_lenses)))
+
+
+def _cmd_invoke(args) -> None:
+    from ta_skills.skill_hooks import invoke
+
+    _print_json(invoke(args.run, args.role, args.runtime))
 
 
 def _cmd_prompt(args) -> None:
@@ -221,7 +249,19 @@ def build_parser() -> argparse.ArgumentParser:
         "for the TradingAgents role skills.",
     )
     parser.add_argument("--version", action="version", version=f"ta {__version__}")
-    top = parser.add_subparsers(dest="group", required=True, metavar="{run,tool,memory,eval}")
+    top = parser.add_subparsers(
+        dest="group", required=True, metavar="{run,tool,memory,eval,skills}"
+    )
+
+    skills = top.add_parser("skills", help="manage published investment skills")
+    skills_sub = skills.add_subparsers(dest="command", required=True)
+    p = skills_sub.add_parser(
+        "install", help="install the pinned upstream packages for this checkout"
+    )
+    p.add_argument(
+        "--value-lenses", metavar="NAMES", help="comma-separated selection (default: all three)"
+    )
+    p.set_defaults(func=_cmd_install)
 
     # ta run ...
     run_p = top.add_parser("run", help="create and drive a research run")
@@ -233,12 +273,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--skills",
         choices=("primary", "all"),
-        help="run the primary pipeline (default), or add the value-investing review",
+        help="run the primary pipeline (default), or also invoke the published investment skills",
     )
     p.add_argument(
         "--value-lenses",
         metavar="NAMES",
-        help=f"select value-review methods ({', '.join(run.VALUE_LENSES)}); implies --skills all",
+        help=f"select published skills ({', '.join(published_skills.PUBLISHED_SKILLS)}); implies --skills all",
     )
     p.add_argument(
         "--analysts",
@@ -286,6 +326,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="markdown (free-text roles) or JSON (structured roles); omitted for the memory role",
     )
     p.set_defaults(func=_cmd_submit)
+
+    p = run_sub.add_parser("invoke", help="invoke a published skill and submit its native response")
+    p.add_argument("role", choices=tuple(published_skills.PUBLISHED_SKILLS))
+    p.add_argument("--run", required=True, metavar="DIR")
+    p.add_argument("--runtime", required=True, choices=("claude", "codex", "omp"))
+    p.set_defaults(func=_cmd_invoke)
 
     p = run_sub.add_parser("finish", help="write the report tree and record the decision")
     p.add_argument("--run", required=True, metavar="DIR")

@@ -69,13 +69,17 @@ def test_value_review_leads_the_research_section_in_all_report_formats(tmp_path)
     rebuilt = run_path(str(script))["reassemble"](tmp_path, "NVDA")
     for report in [markdown, rebuilt]:
         assert (
-            "## II. Research Team Decision\n\n### Value Reviewer\n#### Maintenance capex" in report
+            "## II. Research Team Decision\n\n### Value-Investing Research\n#### Maintenance capex"
+            in report
         )
-        assert report.index("### Value Reviewer") < report.index("### Bull Researcher")
+        assert report.index("### Value-Investing Research") < report.index("### Bull Researcher")
 
     page = (tmp_path / "complete_report.html").read_text()
-    assert '<h3 id="s2-1">Value Reviewer</h3>\n<h4>Maintenance capex</h4>' in page
-    assert '<a href="#s2-1"><span class="bar"></span> <span class="label">Value Reviewer' in page
+    assert '<h3 id="s2-1">Value-Investing Research</h3>\n<h4>Maintenance capex</h4>' in page
+    assert (
+        '<a href="#s2-1"><span class="bar"></span> <span class="label">Value-Investing Research'
+        in page
+    )
     assert "<dt>Value lenses</dt>" in page
     assert {"buffett", "li-lu", "all"} <= set(
         re.findall(r'<span class="field">([^<]*)</span>', page)
