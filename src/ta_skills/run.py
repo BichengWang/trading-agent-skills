@@ -384,7 +384,7 @@ def init_run(
         "max_risk_discuss_rounds": risk,
         "max_tool_rounds": int(config["max_tool_rounds"]),
         "output_language": language or config.get("output_language") or "English",
-        "model_label": model_label or deep_model,
+        "model_label": _model_label(model_label or deep_model),
         "provider": provider,
         "deep_model": deep_model,
         "quick_model": quick_model,
@@ -1083,9 +1083,16 @@ def run_tool(run_dir, name: str, role: str, params: dict[str, str]) -> str:
 # --- finish -----------------------------------------------------------------------------------
 
 
+def _model_label(value: str) -> str:
+    """Expand the shortened Claude Fable model name."""
+    if re.match(r"^fable(?:[-.]|$)", value, re.IGNORECASE):
+        return f"claude-{value}"
+    return value
+
+
 def _slug(value: str) -> str:
     """A model label as a path component (``/ : .`` become ``-``, like the report guard)."""
-    return re.sub(r"[/:.]", "-", value).strip() or "model"
+    return re.sub(r"[/:.]", "-", _model_label(value)).strip() or "model"
 
 
 def _state_log(final_state: dict, settings: dict) -> dict:
