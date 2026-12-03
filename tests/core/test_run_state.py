@@ -15,6 +15,25 @@ from .helpers import PM, SENTIMENT_INPUTS, TRADE_DATE, canned, drive, new_run, s
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "label, expected",
+    [
+        ("fable-5-2", "claude-fable-5-2"),
+        ("fable-5.2", "claude-fable-5.2"),
+        ("claude-fable-5-2", "claude-fable-5-2"),
+        ("gpt-6-sol", "gpt-6-sol"),
+    ],
+)
+def test_init_records_full_model_label(label, expected):
+    assert run.load_state(new_run(model_label=label))["run"]["model_label"] == expected
+
+
+@pytest.mark.unit
+def test_legacy_fable_label_produces_full_report_slug():
+    assert run._slug("fable-5.2") == "claude-fable-5-2"
+
+
+@pytest.mark.unit
 def test_init_writes_the_source_state_field_for_field(isolated_config):
     run_dir = new_run(model_label="gpt/x:1", provider="omp", deep_model="deep", quick_model="quick")
     state = run.load_state(run_dir)

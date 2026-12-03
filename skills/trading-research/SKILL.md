@@ -19,7 +19,7 @@ Runs the TradingAgents pipeline as a team of role subagents. You only sequence t
 | depth | 1 | `--depth` (debate rounds and risk rounds) |
 | language | English | `--language` |
 | portfolio file | none | `--portfolio FILE` |
-| model label | name of the model you run on | `--model-label` (also `--provider`, `--deep-model`, `--quick-model` if known) |
+| model label | full name of the model you run on (e.g. `claude-fable-5-2`) | `--model-label` (also `--provider`, `--deep-model`, `--quick-model` if known) |
 
 Ask only for the ticker if it is missing; use defaults for the rest.
 
