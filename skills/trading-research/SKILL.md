@@ -14,6 +14,7 @@ Runs the TradingAgents pipeline as a team of role subagents. You only sequence t
 | ticker | required | `--ticker` |
 | date | today (`YYYY-MM-DD`, not in the future) | `--date` |
 | analysts | `market,sentiment,news,fundamentals` | `--analysts` |
+| stage graph | none | `--skill-graph FILE` enables and allows installed skills per analyst stage |
 | skills | `primary` (existing research roles) | `--skills all` also invokes the published Buffett, Duan Yongping and Li Lu skills |
 | value skills | all three when `--skills all` is used | `--value-lenses buffett,li-lu` selects a subset and implies `all`. Explicit `primary` conflicts. |
 | depth | 1 | `--depth` (debate rounds and risk rounds) |
@@ -54,11 +55,11 @@ flowchart TD
 
 ## Procedure
 
-1. `uv run ta run init --ticker T --date D [--analysts ...] [--skills primary|all] [--value-lenses CSV] [--depth N] [--language L] [--portfolio FILE] [--model-label L]`. Init installs any selected published skills and prints the absolute run directory, called `RUN` below.
+1. `uv run ta run init --ticker T --date D [--analysts ...] [--skill-graph FILE] [--skills primary|all] [--value-lenses CSV] [--depth N] [--language L] [--portfolio FILE] [--model-label L]`. Use the supplied graph file and omit explicit `--skills primary` with a graph. Init prints the absolute run directory, called `RUN` below.
 2. Loop: `uv run ta run next --run RUN` prints `{"phase": ..., "roles": [...]}`.
    - `done`: leave the loop.
-   - `value_review`: run the commands in “Published skills” below, wait for each invocation, then call `next` again.
-   - otherwise spawn one subagent per listed role (see "Spawning"), wait until all of them finish, then call `next` again. `next` is the only source of truth for what runs; never decide the order yourself.
+   - Track the task handle or process ID of each running role. For each listed role with no active worker, use “Installed skills” below if it appears in `hooks`, or spawn its primary worker otherwise. Both kinds of work can appear in the same response. A hook with an installation error can retry through `invoke`; dispatch other ready workers independently.
+   - When any worker finishes, collect its status, remove its handle and call `next` again. An analyst can hand its working draft to its skills while another analyst is collecting data. When its skills finish, the same analyst role returns for its final report. Give it the usual role and run directory so it reads the revised prompt.
 3. `uv run ta run finish --run RUN --reports-dir "${TRADINGAGENTS_REPORTS_DIR:-docs}"` prints JSON `{"report_dir", "complete_report", "rating"}`. The report lands in the repo's `docs/<TICKER>/<run>/` site tree unless `TRADINGAGENTS_REPORTS_DIR` is set.
 4. If the report landed under `docs/`: `uv run python scripts/report_workflow.py --analysis-date YYYYMMDD --allow-incomplete` (the run's date) to regenerate `docs/index.md` and the ticker hub and compile `_site/`. A validation failure means the report is missing a decision field: report the error.
 5. Final answer: the rating, the price target (read it from `complete_report`, portfolio manager section), the one-line thesis from the decision summary, and the report path. Do not paste the report.
@@ -71,15 +72,15 @@ Tier: `research_manager` and `portfolio_manager` are deep; every other role is q
 
 Give each primary subagent the role id, skill name and `RUN`. Instruction text: `Use the <skill> skill. Run dir: <RUN>. Role: <role>.` The rendered prompt carries the other roles' outputs that it needs.
 
-### Published skills
+### Installed skills
 
-For each role listed in the `value_review` phase, start this command from the repo root. Use the active runtime (`claude`, `codex` or `omp`) and launch the listed roles in parallel.
+For each node listed in `hooks`, start this command from the repo root. Use the active runtime (`claude`, `codex` or `omp`) and launch the listed roles in parallel.
 
 ```bash
 uv run ta run invoke "$role" --run "$RUN" --runtime "$runtime"
 ```
 
-The CLI passes the dated packet to the installed skill using the runtime's published skill selector, captures its native response, and submits it. Wait for each process and check its exit status before continuing. `next` will list any remaining role. The roles are `buffett`, `duan` and `li-lu`. Their `hooks[role]` entries identify the published skill name, absolute installed `SKILL.md` path, repository, revision and source path.
+The CLI passes the dated packet to the verified skill entry point and submits its native response. Stage nodes use `<stage>.<alias>`, such as `fundamentals.buffett`. The post-analyst review uses `buffett`, `duan` and `li-lu`. Check each process's exit status. Use `next` to see what remains.
 
 In an interactive environment that can delegate to workers but lacks the corresponding runtime executable, give one worker the role, run and hook entry. Have it:
 
@@ -89,7 +90,7 @@ In an interactive environment that can delegate to workers but lacks the corresp
 
 ### Claude Code
 
-For primary roles use the Agent (Task) tool with `subagent_type` = the skill name (the `.claude/agents/<skill>.md` definitions pin `sonnet` for quick roles and `opus` for deep roles). Issue all calls of a phase in one message so they run in parallel.
+For primary roles use the Agent (Task) tool with `subagent_type` = the skill name (the `.claude/agents/<skill>.md` definitions pin `sonnet` for quick roles and `opus` for deep roles). Launch ready analysts and hook commands as background tasks and check the run again on each completion.
 
 ### omp
 
@@ -112,7 +113,7 @@ codex exec -m gpt-6-luna -s workspace-write \
   "Use the market-analyst skill. Run dir: $RUN. Role: market." > "$RUN/drafts/market.codex.log" 2>&1 &
 ```
 
-Start each worker of the `analysts` and `value_review` phases as a background job and `wait` for all of them. Run single-role debate and decision phases in the foreground. (`mkdir -p "$RUN/drafts"` first.)
+Start ready workers of the `analysts` and `value_review` phases as background jobs. Keep their handles and poll the run as jobs complete. Run single-role debate and decision phases in the foreground.
 
 ## Parallelism rules
 
@@ -123,11 +124,11 @@ Start each worker of the `analysts` and `value_review` phases as a background jo
 
 ## Failure handling
 
-- After a phase, `ta run next` still lists a role that was spawned: it exited without submitting. Re-spawn that role once. If it still does not submit, stop and report the role and its last error.
+- If a worker exited without an accepted submission, retry it once. If it still fails, report the role and error. An analyst returning after its hooks succeeded is a scheduled revision pass.
 - Never write a role's output yourself, never call `ta run submit` for a role, never edit anything under `RUN` (especially `state.json`). Roles are the only writers.
 - `ta run init` or `finish` failures (bad date, unknown ticker, vendor error): report the error text and stop.
 
 ## Rules
 
 - Never change the ticker or date after init. One run directory per run; never reuse a run directory for a different ticker.
-- No web search and no other skills while orchestrating.
+- Use the run's primary roles and the hooks returned by `next`. The owning analyst chooses whether to request an allowed skill.

@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 TICKER [DATE] [--runtime claude|codex|omp] [--depth N] [--skills primary|all] [--value-lenses CSV]" >&2
+  echo "usage: $0 TICKER [DATE] [--runtime claude|codex|omp] [--depth N] [--skills primary|all] [--value-lenses CSV] [--skill-graph FILE]" >&2
   echo "value lenses: buffett,duan,li-lu" >&2
   exit 2
 }
@@ -13,6 +13,7 @@ RUNTIME=claude
 DEPTH=1
 SKILLS=""
 VALUE_LENSES=""
+SKILL_GRAPH=""
 POSITIONAL=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -20,6 +21,13 @@ while [[ $# -gt 0 ]]; do
     --depth) [[ $# -ge 2 ]] || usage; DEPTH="$2"; shift 2 ;;
     --skills) [[ -n "${2:-}" ]] || usage; SKILLS="$2"; shift 2 ;;
     --value-lenses) [[ -n "${2:-}" ]] || usage; VALUE_LENSES="$2"; shift 2 ;;
+    --skill-graph)
+      [[ -n "${2:-}" ]] || usage
+      case "$2" in
+        /*) SKILL_GRAPH="$2" ;;
+        *) SKILL_GRAPH="$PWD/$2" ;;
+      esac
+      shift 2 ;;
     -h|--help) usage ;;
     -*) echo "unknown option: $1" >&2; usage ;;
     *) POSITIONAL+=("$1"); shift ;;
@@ -58,6 +66,10 @@ PY
 command -v "$RUNTIME" >/dev/null || { echo "runtime CLI not found: $RUNTIME" >&2; exit 1; }
 
 selection=""
+if [[ -n "$SKILL_GRAPH" ]]; then
+  [[ "$SKILLS" != primary ]] || { echo "--skill-graph conflicts with --skills primary" >&2; exit 2; }
+  uv run ta skills graph "$SKILL_GRAPH" > /dev/null
+fi
 if [[ -n "$METHODS" ]]; then
   # Runtimes discover project skills at startup. Install the selected pinned
   # packages before handing the run to the orchestrator.
@@ -69,6 +81,10 @@ if [[ -n "$METHODS" ]]; then
   selection+=". Invoke its published skill hooks with --runtime $RUNTIME. "
 elif [[ -n "$SKILLS" ]]; then
   selection="Initialize the run with --skills primary. "
+fi
+if [[ -n "$SKILL_GRAPH" ]]; then
+  printf -v graph_arg '%q' "$SKILL_GRAPH"
+  selection+="Pass --skill-graph $graph_arg to ta run init. Invoke scheduled skill hooks with --runtime $RUNTIME. "
 fi
 PROMPT="Use the trading-research skill. Ticker: ${TICKER}. Date: ${DATE}. Depth: ${DEPTH}. \
 ${selection}Run the full pipeline to completion and finish with the rating, price target and report path."

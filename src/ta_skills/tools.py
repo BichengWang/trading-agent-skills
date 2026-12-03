@@ -10,6 +10,7 @@ A tool's ``description`` is its docstring, verbatim: it is the text the model se
 """
 
 import inspect
+import json
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -17,8 +18,13 @@ from typing import Any
 
 from ta_skills.data.date_window import as_of, as_of_window
 from ta_skills.data.errors import NoMarketDataError, VendorUnavailableError
+from ta_skills.data.indicator_registry import INDICATORS
+from ta_skills.data.indicators import get_stock_stats_indicators_window
 from ta_skills.data.router import no_data_available, route_to_vendor, vendor_unavailable
-from ta_skills.data.vendors.yahoo.snapshot import build_verified_market_snapshot
+from ta_skills.data.vendors.yahoo.snapshot import (
+    build_technical_packet,
+    build_verified_market_snapshot,
+)
 
 # Marks a Param without a default: the caller must supply it.
 REQUIRED = inspect.Parameter.empty
@@ -74,7 +80,9 @@ def get_stock_data(ticker, trade_date, start_date, end_date):
     return route_to_vendor("get_stock_data", ticker, start_date, end_date)
 
 
-def get_indicators(ticker, trade_date, indicator, curr_date, look_back_days=30):
+def get_indicators(
+    ticker, trade_date, indicator, curr_date, look_back_days=30, calculation="configured"
+):
     """
     Retrieve a single technical indicator for the instrument under analysis.
     Uses the configured technical_indicators vendor.
@@ -88,14 +96,25 @@ def get_indicators(ticker, trade_date, indicator, curr_date, look_back_days=30):
     # LLMs sometimes pass multiple indicators as a comma-separated string;
     # split and process each individually.
     curr_date = as_of(curr_date, trade_date)
+    if calculation not in {"configured", "python"}:
+        raise ValueError("calculation must be configured or python")
     look_back_days = _bounded_lookback(look_back_days)
     indicators = [i.strip().lower() for i in indicator.split(",") if i.strip()]
     results = []
     for ind in indicators:
         try:
-            results.append(
-                route_to_vendor("get_indicators", ticker, ind, curr_date, look_back_days)
-            )
+            if calculation == "python":
+                results.append(
+                    get_stock_stats_indicators_window(ticker, ind, curr_date, look_back_days)
+                )
+            else:
+                results.append(
+                    route_to_vendor("get_indicators", ticker, ind, curr_date, look_back_days)
+                )
+        except VendorUnavailableError as exc:
+            results.append(vendor_unavailable("get_indicators", exc))
+        except NoMarketDataError as exc:
+            results.append(no_data_available(exc))
         except ValueError as e:
             results.append(str(e))
     return "\n\n".join(results)
@@ -107,7 +126,9 @@ _NO_VERIFIED_PRICES = (
 )
 
 
-def get_verified_market_snapshot(ticker, trade_date, curr_date, look_back_days=30):
+def get_verified_market_snapshot(
+    ticker, trade_date, curr_date, look_back_days=30, output_format="markdown", indicators=None
+):
     """Deterministic verification snapshot for exact market-data claims.
 
     Returns the latest OHLCV row on or before curr_date, common technical
@@ -115,9 +136,24 @@ def get_verified_market_snapshot(ticker, trade_date, curr_date, look_back_days=3
     price levels, Bollinger bands, RSI, MACD, moving averages, support /
     resistance, or historical comparisons, and treat it as the source of truth.
     """
-    # A vendor failure must come back as text, not abort the caller.
+    cutoff = as_of(curr_date, trade_date)
+    options = {}
+    if indicators is not None:
+        names = (
+            list(INDICATORS)
+            if indicators.strip().lower() == "all"
+            else [name.strip().lower() for name in indicators.split(",") if name.strip()]
+        )
+        if not names or set(names).difference(INDICATORS):
+            raise ValueError(f"choose registered indicators from {', '.join(INDICATORS)} or all")
+        options["indicators"] = names
     try:
-        return build_verified_market_snapshot(ticker, as_of(curr_date, trade_date), look_back_days)
+        if output_format == "json":
+            packet = build_technical_packet(ticker, cutoff, look_back_days, **options)
+            return json.dumps(packet, ensure_ascii=False, allow_nan=False)
+        if output_format != "markdown":
+            raise ValueError("output_format must be markdown or json")
+        return build_verified_market_snapshot(ticker, cutoff, look_back_days, **options)
     except VendorUnavailableError as exc:
         return vendor_unavailable("get_verified_market_snapshot", exc) + _NO_VERIFIED_PRICES
     except NoMarketDataError as exc:
@@ -274,6 +310,12 @@ _PARAMS: dict[str, tuple[Param, ...]] = {
             "curr_date", str, REQUIRED, "The current trading date you are trading on, YYYY-mm-dd"
         ),
         Param("look_back_days", int, 30, "how many days to look back"),
+        Param(
+            "calculation",
+            str,
+            "configured",
+            "python computes from OHLCV; configured uses the vendor chain",
+        ),
     ),
     "get_verified_market_snapshot": (
         Param("curr_date", str, REQUIRED, "the current trading date, YYYY-mm-dd"),
@@ -282,6 +324,13 @@ _PARAMS: dict[str, tuple[Param, ...]] = {
             int,
             30,
             "number of recent trading rows to include for sanity-checking",
+        ),
+        Param("output_format", str, "markdown", "markdown or json; json returns numeric fields"),
+        Param(
+            "indicators",
+            str,
+            None,
+            "comma-separated registered names, all, or omit for the common daily set",
         ),
     ),
     "get_fundamentals": (

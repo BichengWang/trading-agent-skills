@@ -37,15 +37,27 @@ def _cmd_init(args) -> None:
         quick_model=args.quick_model,
         skills=args.skills,
         value_lenses=args.value_lenses,
+        skill_graph=args.skill_graph,
     )
     print(run_dir)
 
 
 def _cmd_next(args) -> None:
-    phase, roles = run.next_phase(run.load_state(args.run))
+    from ta_skills.skill_graph import SkillGraphError
+
+    state = run.load_state(args.run)
+    phase, roles = run.next_phase(state)
     result = {"phase": phase, "roles": roles}
-    if phase == "value_review":
-        result["hooks"] = _installed_hooks(roles)
+    hooks = {}
+    for role in roles:
+        if phase == "value_review" or run.stage_skill(state, role):
+            try:
+                hooks[role] = run.skill_hook_for_state(state, role)
+            except (SkillGraphError, published_skills.SkillInstallError) as exc:
+                # Other stages can still run while this package is unavailable.
+                hooks[role] = {"error": str(exc)}
+    if hooks:
+        result["hooks"] = hooks
     _print_json(result)
 
 
@@ -68,10 +80,21 @@ def _cmd_install(args) -> None:
     _print_json(_installed_hooks(run.select_value_lenses("all", args.value_lenses)))
 
 
+def _cmd_graph(args) -> None:
+    from ta_skills.skill_graph import load_graph
+
+    _print_json(load_graph(args.file))
+
+
 def _cmd_invoke(args) -> None:
     from ta_skills.skill_hooks import invoke
 
     _print_json(invoke(args.run, args.role, args.runtime))
+
+
+def _cmd_request(args) -> None:
+    role = run.request_stage_skill(args.run, args.stage, args.skill)
+    _print_json({"role": role})
 
 
 def _cmd_prompt(args) -> None:
@@ -241,6 +264,13 @@ def _cmd_tool(args, extras: list[str]) -> None:
 # --- parser -----------------------------------------------------------------------------------
 
 
+def _role_arg(value: str) -> str:
+    stage, _, alias = value.partition(".")
+    if value in run.ROLES or (stage in run.ANALYSTS and alias):
+        return value
+    raise argparse.ArgumentTypeError(f"unknown role {value!r}; use a role listed by 'run next'")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ta",
@@ -253,7 +283,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="group", required=True, metavar="{run,tool,memory,eval,skills}"
     )
 
-    skills = top.add_parser("skills", help="manage published investment skills")
+    skills = top.add_parser("skills", help="inspect a stage graph or install published skills")
     skills_sub = skills.add_subparsers(dest="command", required=True)
     p = skills_sub.add_parser(
         "install", help="install the pinned upstream packages for this checkout"
@@ -263,6 +293,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=_cmd_install)
 
+    p = skills_sub.add_parser(
+        "graph", help="validate a TOML stage graph and show its skill bindings"
+    )
+    p.add_argument("file", metavar="FILE")
+    p.set_defaults(func=_cmd_graph)
+
     # ta run ...
     run_p = top.add_parser("run", help="create and drive a research run")
     run_sub = run_p.add_subparsers(dest="command", required=True)
@@ -270,6 +306,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = run_sub.add_parser("init", help="create a run directory; prints its path")
     p.add_argument("--ticker", required=True)
     p.add_argument("--date", required=True, help="analysis date, YYYY-MM-DD, not in the future")
+    p.add_argument(
+        "--skill-graph", metavar="FILE", help="TOML file configuring skills by analyst stage"
+    )
     p.add_argument(
         "--skills",
         choices=("primary", "all"),
@@ -283,7 +322,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--analysts",
         default="market,sentiment,news,fundamentals",
-        help="comma-separated: market,sentiment,news,fundamentals (social = sentiment)",
+        help="comma-separated: market, sentiment, news, fundamentals (technical = market, social = sentiment)",
     )
     p.add_argument(
         "--depth",
@@ -313,12 +352,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=_cmd_next)
 
     p = run_sub.add_parser("prompt", help="print a role's fully rendered prompt")
-    p.add_argument("role", choices=run.ROLES)
+    p.add_argument(
+        "role", type=_role_arg, help="primary role or a scheduled skill node from 'run next'"
+    )
     p.add_argument("--run", required=True, metavar="DIR")
     p.set_defaults(func=_cmd_prompt)
 
     p = run_sub.add_parser("submit", help="validate and apply a role's output")
-    p.add_argument("role", choices=run.ROLES)
+    p.add_argument(
+        "role", type=_role_arg, help="primary role or a scheduled skill node from 'run next'"
+    )
     p.add_argument("--run", required=True, metavar="DIR")
     p.add_argument(
         "--file",
@@ -327,8 +370,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=_cmd_submit)
 
-    p = run_sub.add_parser("invoke", help="invoke a published skill and submit its native response")
-    p.add_argument("role", choices=tuple(published_skills.PUBLISHED_SKILLS))
+    p = run_sub.add_parser("request", help="request an optional skill allowed for an analyst stage")
+    p.add_argument("skill", help="skill alias in the stage's allow list")
+    p.add_argument("--stage", required=True, help="analyst stage requesting this skill")
+    p.add_argument("--run", required=True, metavar="DIR")
+    p.set_defaults(func=_cmd_request)
+
+    p = run_sub.add_parser("invoke", help="invoke a scheduled skill and submit its native response")
+    p.add_argument(
+        "role", type=_role_arg, help="skill node listed in the hooks returned by 'run next'"
+    )
     p.add_argument("--run", required=True, metavar="DIR")
     p.add_argument("--runtime", required=True, choices=("claude", "codex", "omp"))
     p.set_defaults(func=_cmd_invoke)

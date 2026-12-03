@@ -8,7 +8,8 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ta_skills import published_skills, run
+from ta_skills import run
+from ta_skills.data.files import locked
 
 
 def _omp_selector(entry: Path, config: Path) -> str:
@@ -50,9 +51,22 @@ def _omp_selector(entry: Path, config: Path) -> str:
 
 
 def invoke(run_dir, role: str, runtime: str) -> dict:
-    spec = published_skills.PUBLISHED_SKILLS[role]
+    state = run.load_state(run_dir)
+    if role not in run.VALUE_LENSES and not run.stage_skill(state, role):
+        raise run.RunError(f"{role!r} is not a skill node in this run")
+    # Two orchestration polls can see the same ready node. Only one starts a runtime.
+    with locked(Path(run_dir) / "drafts" / f"{role}.invocation", wait=False) as acquired:
+        if not acquired:
+            raise run.RunError(f"{role} is already running")
+        return _invoke_once(run_dir, role, runtime)
+
+
+def _invoke_once(run_dir, role: str, runtime: str) -> dict:
     # Checks eligibility and resolves the pinned package before starting a model.
+    hook = run.skill_hook(run_dir, role)
     packet = run.prompt_for(run_dir, role)
+    skill = Path(hook["path"])
+    name = hook["skill"]
     model = run.load_state(run_dir)["run"].get("quick_model")
     model_args = ["--model", model] if model and model != "unspecified" else []
     with TemporaryDirectory(dir=Path(run_dir) / "drafts", prefix=f"{role}-") as temp:
@@ -61,10 +75,9 @@ def invoke(run_dir, role: str, runtime: str) -> dict:
             # Exact-path mentions select discovered skills. Register the pinned folder
             # in this invocation's workspace even when TA_SKILLS_DIR is elsewhere.
             workspace = Path(temp).resolve()
-            skill = published_skills.skill_path(role)
             catalog = workspace / ".agents" / "skills"
             catalog.mkdir(parents=True)
-            (catalog / spec.name).symlink_to(skill.parent, target_is_directory=True)
+            (catalog / name).symlink_to(skill.parent, target_is_directory=True)
             cmd = [
                 "codex",
                 "exec",
@@ -79,15 +92,13 @@ def invoke(run_dir, role: str, runtime: str) -> dict:
                 str(answer.resolve()),
                 "-",
             ]
-            packet = f"[${spec.name}]({skill})\n\n{packet}"
+            packet = f"[${name}]({skill})\n\n{packet}"
         elif runtime == "claude":
             # A bare /name can resolve to a personal skill ahead of this project's copy.
             # The plugin directory name supplies a private, revision-specific namespace.
-            plugin = Path(temp) / f"published-{role}-{spec.revision[:12]}"
+            plugin = Path(temp) / f"published-{name}-{hook['revision'][:12]}"
             (plugin / "skills").mkdir(parents=True)
-            (plugin / "skills" / spec.name).symlink_to(
-                published_skills.skill_path(role).parent, target_is_directory=True
-            )
+            (plugin / "skills" / name).symlink_to(skill.parent, target_is_directory=True)
             cmd = [
                 "claude",
                 "-p",
@@ -103,10 +114,10 @@ def invoke(run_dir, role: str, runtime: str) -> dict:
                 "Read,Glob,Grep,Skill",
                 *model_args,
             ]
-            packet = f"/{plugin.name}:{spec.name} {packet}"
+            packet = f"/{plugin.name}:{name} {packet}"
         elif runtime == "omp":
             config = Path(temp).resolve() / "omp-config.yml"
-            selector = _omp_selector(published_skills.skill_path(role), config)
+            selector = _omp_selector(skill, config)
             cmd = [
                 "omp",
                 "-p",
@@ -131,11 +142,9 @@ def invoke(run_dir, role: str, runtime: str) -> dict:
             detail = (result.stderr.strip() or result.stdout.strip())[-1800:].decode(
                 "utf-8", errors="replace"
             )
-            raise run.RunError(
-                f"{runtime} failed invoking {spec.name} ({result.returncode}): {detail}"
-            )
+            raise run.RunError(f"{runtime} failed invoking {name} ({result.returncode}): {detail}")
         if runtime != "codex":
             answer.write_bytes(result.stdout)
         if not answer.is_file():
-            raise run.RunError(f"{runtime} returned no answer for {spec.name}")
+            raise run.RunError(f"{runtime} returned no answer for {name}")
         return run.submit_role(run_dir, role, answer)

@@ -12,7 +12,7 @@ Output format: Markdown (free text).
 ## Procedure
 
 1. `uv run ta run prompt market --run RUN` and read the full output. It holds the system part, a `---HUMAN---` line, then the human part. Treat the whole text as your instructions for this turn.
-2. Gather data with the tools the prompt names (get_stock_data, get_indicators, get_verified_market_snapshot). Map each tool name to a shell call:
+2. Before the initial draft, request the Python-computed daily technical packet for the run's trade date with `uv run ta tool get_verified_market_snapshot --run RUN --role market --curr-date YYYY-MM-DD --output-format json --indicators all`. Use its session date, units and values for exact numeric claims. Preserve any missing-data reason, and identify the source and date in the report. Configured market-stage skills receive this same packet. On a revision turn, reuse the captured packet provided in the prompt. Use `get_stock_data` for additional price history. For a historical indicator series or a weekly/monthly reading, pass `--calculation python` to `get_indicators` to compute it locally from OHLCV. Check the lookback covers the required periods before quoting a reading. Map each tool name to a shell call:
    `uv run ta tool NAME --run RUN --role market --param value ...`
    List the params and descriptions with `uv run ta tool list --role market`. Only the listed tools exist. When a call prints the wrap-up notice, stop calling tools and write the output.
 3. Write the output the prompt asks for as markdown to `RUN/drafts/market.md` (`mkdir -p RUN/drafts` first). Write the report itself only: no preamble about these steps.
@@ -22,7 +22,7 @@ Output format: Markdown (free text).
 
 ## Rules
 
-- Use only evidence from the rendered prompt and the tool outputs. No web search, no browsing, no other skills.
+- Use only the rendered prompt, the role's tool results and market-stage skill outputs supplied by the orchestrator. The scheduler controls which skills run.
 - Never change the ticker or the trade date; they come from the run state.
 - Never read other roles' outputs or `state.json` directly; everything you may use is already in the rendered prompt.
 - Never edit files under the run directory other than your own draft; never edit `state.json`.
