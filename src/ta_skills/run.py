@@ -138,7 +138,7 @@ SPEAKER_PREFIX = {
     "neutral": "Neutral Analyst",
 }
 
-ANALYST_ALIASES = {"social": "sentiment"}
+ANALYST_ALIASES = {"social": "sentiment", "technical": "market"}
 
 DEBATE_ROUNDS_ENV = "TRADINGAGENTS_MAX_DEBATE_ROUNDS"
 RISK_ROUNDS_ENV = "TRADINGAGENTS_MAX_RISK_ROUNDS"
@@ -334,6 +334,7 @@ def init_run(
     quick_model: str = "unspecified",
     skills: str | None = None,
     value_lenses: str | None = None,
+    skill_graph: str | Path | None = None,
 ) -> Path:
     """Create a run directory and its initial state; return the run directory."""
     from ta_skills.identity import detect_asset_type, resolve_instrument_identity
@@ -353,9 +354,25 @@ def init_run(
     kind = detect_asset_type(symbol) if asset_type == "auto" else asset_type
     selected = parse_analysts(analysts)
     lenses = select_value_lenses(skills, value_lenses)
+    graph = None
+    if skill_graph is not None:
+        from ta_skills.skill_graph import load_graph
+
+        if skills == "primary":
+            raise RunError("--skill-graph requires additional skills; omit --skills primary")
+        graph = load_graph(skill_graph)
     if lenses and "fundamentals" not in selected:
         raise RunError("value review requires the fundamentals analyst in --analysts")
     config = get_config()
+    if (
+        graph
+        and "market" in selected
+        and graph["stages"].get("market", {}).get("enable")
+        and int(config["max_tool_rounds"]) < 1
+    ):
+        raise RunError(
+            "market stage skills need at least one market tool round for the shared snapshot"
+        )
     debate = _rounds(debate_rounds, DEBATE_ROUNDS_ENV, depth, config["max_debate_rounds"])
     risk = _rounds(risk_rounds, RISK_ROUNDS_ENV, depth, config["max_risk_discuss_rounds"])
 
@@ -395,6 +412,8 @@ def init_run(
         "memory_due": [],
         "memory_failed": [],
     }
+    if graph is not None:
+        state["run"]["skill_graph"] = graph
 
     parent = Path(config["runs_dir"]).expanduser() / safe
     parent.mkdir(parents=True, exist_ok=True)
@@ -449,11 +468,123 @@ def next_risk_speaker(state: dict) -> str:
     return "aggressive"
 
 
+def _stage_config(run: dict, stage: str) -> dict:
+    return run.get("skill_graph", {}).get("stages", {}).get(stage, {})
+
+
+@contextmanager
+def _stage_data_lock(run_dir, stage: str) -> Iterator[bool]:
+    """Finish recording a stage tool call before its working report freezes the shared inputs."""
+    if stage in ANALYSTS:
+        settings = load_state(run_dir)["run"]
+        if stage in settings["selected_analysts"] and any(_stage_config(settings, stage).values()):
+            with locked(Path(run_dir) / "tools" / f"{stage}.handoff"):
+                yield True
+            return
+    yield False
+
+
+def _is_snapshot(tool: str, params: dict) -> bool:
+    return tool == "get_verified_market_snapshot" and params.get("output_format") == "json"
+
+
+def _is_snapshot_result(text: str) -> bool:
+    if text.startswith(("NO_DATA_AVAILABLE:", "DATA_UNAVAILABLE:")):
+        return True
+    try:
+        packet = json.loads(text)
+        return (
+            isinstance(packet, dict)
+            and isinstance(packet.get("ohlcv"), dict)
+            and isinstance(packet.get("indicators"), dict)
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _has_snapshot(settings: dict) -> bool:
+    return any(
+        _is_snapshot(entry["tool"], entry["params"]) and _is_snapshot_result(entry["text"])
+        for entry in settings.get("stage_evidence", {}).get("market", [])
+    )
+
+
+def _snapshot_command(state: dict) -> str:
+    return (
+        "uv run ta tool get_verified_market_snapshot --run RUN --role market "
+        f"--curr-date {state['trade_date']} --output-format json --indicators all"
+    )
+
+
+def stage_skill(state: dict, role: str) -> tuple[str, str] | None:
+    """Identify a declared stage-scoped role without parsing arbitrary strings as file paths."""
+    stage, sep, alias = role.partition(".")
+    run = state["run"]
+    if sep and stage in run["selected_analysts"]:
+        config = _stage_config(run, stage)
+        if alias in config.get("enable", []) or alias in config.get("allow", []):
+            return stage, alias
+    return None
+
+
+def _stage_nodes(run: dict, stage: str) -> list[str]:
+    config = _stage_config(run, stage)
+    enabled = config.get("enable", [])
+    requested = run.get("stage_requests", {}).get(stage, [])
+    selected = [alias for alias in config.get("allow", []) if alias in requested]
+    return [f"{stage}.{alias}" for alias in dict.fromkeys([*enabled, *selected])]
+
+
+def request_stage_skill(run_dir, stage: str, skill: str) -> str:
+    """Activate an optional skill before the analyst hands its working report to the children."""
+    stage = ANALYST_ALIASES.get(stage, stage)
+    role = f"{stage}.{skill}"
+    with update_state(run_dir) as state:
+        run = state["run"]
+        if not stage_skill(state, role):
+            raise RunError(f"skill {skill!r} is not configured for the selected {stage!r} stage")
+        if stage in run["done_roles"] or stage in run.get("stage_drafts", {}):
+            raise RunError(f"request {role} before submitting the {stage} working report")
+        if stage == "market" and run["max_tool_rounds"] < 1:
+            raise RunError(
+                "market stage skills need at least one market tool round for the shared snapshot"
+            )
+        if role not in _stage_nodes(run, stage):
+            run.setdefault("stage_requests", {}).setdefault(stage, []).append(skill)
+    return role
+
+
+def skill_hook_for_state(state: dict, role: str) -> dict:
+    """Resolve the exact installed entry point for a scheduled graph or legacy skill."""
+    from ta_skills.skill_graph import published_hook, resolve_skill
+
+    _require_runnable(state, role)
+    node = stage_skill(state, role)
+    if node:
+        return resolve_skill(state["run"]["skill_graph"], node[1])
+    if role in VALUE_LENSES:
+        return published_hook(role)
+    raise RunError(f"{role!r} is not an external skill")
+
+
+def skill_hook(run_dir, role: str) -> dict:
+    return skill_hook_for_state(load_state(run_dir), role)
+
+
 def next_phase(state: dict) -> tuple[str, list[str]]:
     """The phase the run is in and the roles to run now."""
     run = state["run"]
     done = set(run["done_roles"])
-    pending = [r for r in (*run["selected_analysts"], "memory") if r not in done]
+    pending = []
+    for role in (*run["selected_analysts"], "memory"):
+        if role in done:
+            continue
+        if role in run.get("stage_drafts", {}):
+            children = [node for node in _stage_nodes(run, role) if node not in done]
+            if children:
+                pending.extend(children)
+                continue
+        pending.append(role)
     if pending:
         return "analysts", pending
     if "value_reviewer" not in done:  # Older runs may already have a completed combined review.
@@ -485,7 +616,7 @@ def turn_of(state: dict, role: str) -> int | None:
 
 
 def _require_runnable(state: dict, role: str) -> None:
-    if role not in ROLES:
+    if role not in ROLES and not stage_skill(state, role):
         raise RunError(f"unknown role {role!r}; roles: {', '.join(ROLES)}")
     phase, roles = next_phase(state)
     if role not in roles:
@@ -671,11 +802,107 @@ def _value_inputs(state: dict) -> str:
     )
 
 
+def _record_stage_sentiment_sources(run_dir, settings: dict) -> None:
+    """Freeze the prefetched sentiment sources that were available at the handoff."""
+    path = Path(run_dir) / "sentiment_inputs.json"
+    if not path.is_file():
+        return
+    sources = json.loads(path.read_text(encoding="utf-8"))
+    dates = {key: sources[key] for key in ("start_date", "end_date") if key in sources}
+    entries = settings.setdefault("stage_evidence", {}).setdefault("sentiment", [])
+    for key in ("news_block", "stocktwits_block", "reddit_block"):
+        if sources.get(key):
+            entries.append(
+                {
+                    "id": f"sentiment-{key}",
+                    "call": 0,
+                    "tool": key,
+                    "params": dates,
+                    "text": excerpt(sources[key]),
+                }
+            )
+
+
+def _stage_packet(state: dict, stage: str) -> str:
+    run = state["run"]
+    entries = sorted(run.get("stage_evidence", {}).get(stage, []), key=lambda row: row["call"])
+    evidence = [f"{source_label(entry)}\n{entry['text']}" for entry in entries]
+    if stage == "market":
+        evidence.insert(
+            0,
+            "Technical source: Python computes the verified OHLCV and indicator values for the "
+            "recorded session. Read each indicator's unit, parameters and missing reason from "
+            "the JSON snapshot. An unavailable value has no numeric observation.",
+        )
+    return "\n\n".join(
+        [
+            f"# {state['company_of_interest']} {stage} research as of {state['trade_date']}",
+            f"Output language: {run['output_language']}",
+            get_instrument_context_from_state(state),
+            "## Working analyst report",
+            run["stage_drafts"][stage],
+            "## Analyst source data",
+            *(evidence or ["No tool results were recorded for this stage."]),
+        ]
+    )
+
+
+def _stage_instructions(state: dict, stage: str) -> str:
+    run = state["run"]
+    config = _stage_config(run, stage)
+    enabled, allowed = config.get("enable", []), config.get("allow", [])
+    if not enabled and not allowed:
+        return ""
+    if stage in run.get("stage_drafts", {}):
+        results = run.get("stage_results", {})
+        sections = [
+            f"### {node}\n\n{results[node]}" for node in _stage_nodes(run, stage) if node in results
+        ]
+        return "\n\n".join(
+            [
+                "## Revise your working report",
+                "Evaluate the skill findings below against your evidence. Explain how they affect "
+                "your final analysis, including disagreements or missing evidence. Submit the final "
+                "report in this analyst's usual format.",
+                _stage_packet(state, stage),
+                *sections,
+            ]
+        )
+    lines = ["## Configured stage skills"]
+    if stage == "market":
+        lines.append(f"Capture the shared technical evidence first: `{_snapshot_command(state)}`.")
+    refs = run["skill_graph"]["skills"]
+    for alias in dict.fromkeys([*enabled, *allowed]):
+        description = refs[alias].get("description")
+        if description:
+            lines.append(f"- {alias}: {description}")
+    if enabled:
+        lines.append(f"The following skills will review your working report: {', '.join(enabled)}.")
+    optional = [name for name in allowed if name not in enabled]
+    if optional:
+        lines.append(
+            f"You may request {', '.join(optional)} before submitting. Run "
+            f"`uv run ta run request ALIAS --stage {stage} --run RUN` for each skill you want."
+        )
+    lines.append(
+        "Gather your usual evidence and submit the analyst report. If a skill is enabled or "
+        "requested, the orchestrator will return its findings to you for a final submission."
+    )
+    return "\n\n".join(lines)
+
+
 def render_role_prompt(role: str, state: dict, run_dir=None) -> str:
     """The local role's prompt, or the input packet for an installed published skill."""
+    node = stage_skill(state, role)
+    if node:
+        return _stage_packet(state, node[0])
     if role in VALUE_LENSES:
         return _value_inputs(state)
     system, human = prompts.render_skill(ROLE_SKILL[role], prompt_values(role, state, run_dir))
+    if role in ANALYSTS:
+        instructions = _stage_instructions(state, role)
+        if instructions:
+            system += "\n\n" + instructions
     if role in (*DEBATE_ROLES, *RISK_ROLES, "portfolio_manager") and state.get("value_review"):
         system += f"\n\n## Value-investing review\n\n{state['value_review']}"
     if role in STRUCTURED:
@@ -700,6 +927,9 @@ def prompt_for(run_dir, role: str) -> str:
             "the memory role's prompts come from `ta memory due`, one per pending decision"
         )
     _require_runnable(state, role)
+    node = stage_skill(state, role)
+    if node:
+        return _stage_packet(state, node[0])
     if role in VALUE_LENSES:
         published_skills.ensure_skills([role])
         return _value_inputs(state)
@@ -845,9 +1075,10 @@ def submit_role(run_dir, role: str, file=None) -> dict:
     if file is None:
         raise RunError(f"submit {role} needs --file PATH")
     published = role in VALUE_LENSES
-    text = _read_submission(file, verbatim=published)
-    with update_state(run_dir) as state:
+    text = _read_submission(file, verbatim=published or "." in role)
+    with _stage_data_lock(run_dir, role), update_state(run_dir) as state:
         _require_runnable(state, role)
+        node = stage_skill(state, role)
         turn = turn_of(state, role)
         failed: RunError | None = None
         rendered = text.strip()
@@ -864,16 +1095,41 @@ def submit_role(run_dir, role: str, file=None) -> dict:
             raise failed
 
         out = Path(run_dir) / "outputs"
+        settings = state["run"]
+        if (
+            role in ANALYSTS
+            and _stage_nodes(settings, role)
+            and role not in settings.get("stage_drafts", {})
+        ):
+            if role == "market" and not _has_snapshot(settings):
+                raise RunError(
+                    f"the technical skills need the shared snapshot; run `{_snapshot_command(state)}` first"
+                )
+            if role == "sentiment":
+                _record_stage_sentiment_sources(run_dir, settings)
+            (out / f"{role}.working.md").write_text(rendered, encoding="utf-8")
+            settings.setdefault("stage_drafts", {})[role] = rendered
+            settings["submit_failures"].pop(role, None)
+            phase, roles = next_phase(state)
+            return {
+                "role": role,
+                "accepted": True,
+                "provisional": True,
+                "phase": phase,
+                "roles": roles,
+            }
         label = role_label(role, turn)
         if role in STRUCTURED:
             (out / f"{label}.json").write_text(text, encoding="utf-8")
-        if published:
+        if published or node:
             (out / f"{label}.md").write_bytes(text.encode("utf-8"))
         else:
             (out / f"{label}.md").write_text(rendered, encoding="utf-8")
 
         if role in ANALYSTS:
             state[REPORT_KEY[role]] = rendered
+        elif node:
+            settings.setdefault("stage_results", {})[role] = text
         elif role in DEBATE_ROLES:
             _apply_debate(state, role, rendered)
         elif role in RISK_ROLES:
@@ -885,7 +1141,7 @@ def submit_role(run_dir, role: str, file=None) -> dict:
         elif role == "portfolio_manager":
             _apply_portfolio_manager(state, rendered, obj.rating.value)
         state["run"]["submit_failures"].pop(role, None)
-        if role in ONE_SHOT:
+        if role in ONE_SHOT or node:
             state["run"]["done_roles"].append(role)
         if published:
             selected = state["run"]["value_lenses"]
@@ -1044,7 +1300,7 @@ def run_tool(run_dir, name: str, role: str, params: dict[str, str]) -> str:
     Once the role's ``max_tool_rounds`` are spent the tool is not run and the
     wrap-up instruction is returned instead (the source's ``WRAP_UP`` turn).
     """
-    from ta_skills.tools import TOOLS, call_tool
+    from ta_skills.tools import TOOLS
 
     if role not in ANALYSTS:
         raise RunError(f"{role!r} is not an analyst role; analysts: {', '.join(ANALYSTS)}")
@@ -1055,28 +1311,69 @@ def run_tool(run_dir, name: str, role: str, params: dict[str, str]) -> str:
         )
     if name not in TOOLS:
         raise RunError(f"unknown tool {name!r}")
+    with _stage_data_lock(run_dir, role) as graph_stage:
+        return _run_analyst_tool(run_dir, name, role, params, graph_stage)
+
+
+def _run_analyst_tool(run_dir, name, role, params, graph_stage: bool) -> str:
+    from ta_skills.tools import call_tool
+
     with update_state(run_dir) as state:
-        calls = state["run"]["tool_calls"]
-        if calls.get(role, 0) >= state["run"]["max_tool_rounds"]:
+        settings = state["run"]
+        calls = settings["tool_calls"]
+        call = calls.get(role, 0) + 1
+        maximum = settings["max_tool_rounds"]
+        if graph_stage and (
+            role in settings.get("stage_drafts", {}) or role in settings["done_roles"]
+        ):
+            return "The analyst source data is frozen. Use the evidence in the stage packet."
+        if call > maximum:
             return WRAP_UP
-        calls[role] = calls.get(role, 0) + 1
-        call = calls[role]
-        review_enabled = bool(state["run"].get("value_lenses"))
+        if (
+            graph_stage
+            and role == "market"
+            and call == maximum
+            and not _has_snapshot(settings)
+            and not _is_snapshot(name, params)
+        ):
+            return f"The last market tool round is available for the shared snapshot: `{_snapshot_command(state)}`."
+        # The per-stage lock already reserves this call. Commit it with its data so a
+        # crashed or invalid final snapshot request can be retried after resuming.
+        if not graph_stage:
+            calls[role] = call
+        review_enabled = bool(settings.get("value_lenses"))
         ticker, trade_date = state["company_of_interest"], state["trade_date"]
     try:
         output = call_tool(name, ticker, trade_date, **params)
     except ValueError as exc:
         raise RunError(str(exc), code=2) from exc
+    if graph_stage and _is_snapshot(name, params) and not _is_snapshot_result(output):
+        raise RunError(f"could not obtain the structured technical snapshot: {output}", code=2)
     log = Path(run_dir) / "tools" / f"{role}.log"
     with locked(log), open(log, "a", encoding="utf-8") as fh:
         args = ", ".join(f"{k}={v}" for k, v in params.items())
-        ref = f"[{role}-{call}] " if review_enabled else ""
+        ref = f"[{role}-{call}] " if review_enabled or graph_stage else ""
         fh.write(
             f"[{datetime.now().isoformat(timespec='seconds')}] {ref}{name}({args})\n{output}\n\n"
         )
-    if review_enabled:
+    if review_enabled or graph_stage:
         with update_state(run_dir) as state:
-            record_evidence(state, role, call, name, params, output)
+            if review_enabled:
+                record_evidence(state, role, call, name, params, output)
+            if graph_stage and role not in state["run"]["done_roles"]:
+                # A structured snapshot is the common input to both the technical analyst
+                # and its skills. Preserve its exact JSON, including unavailable fields.
+                state["run"]["tool_calls"][role] = call
+                full_snapshot = _is_snapshot(name, params)
+                state["run"].setdefault("stage_evidence", {}).setdefault(role, []).append(
+                    {
+                        "id": f"{role}-{call}",
+                        "call": call,
+                        "tool": name,
+                        "params": params,
+                        "text": output if full_snapshot else excerpt(output),
+                    }
+                )
     return output
 
 

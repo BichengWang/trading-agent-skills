@@ -32,6 +32,12 @@ def report_settings(config: dict, run: dict) -> dict:
     if run.get("skills") == "all":
         settings["skills"] = "all"
         settings["value_lenses"] = list(run["value_lenses"])
+    if run.get("stage_results"):
+        catalog = run["skill_graph"]["skills"]
+        settings["stage_skills"] = {
+            node: catalog[node.split(".", 1)[1]]["revision"]
+            for node in sorted(run["stage_results"])
+        }
     return settings
 
 
@@ -68,6 +74,8 @@ def _header(ticker: str, final_state: dict, settings: dict | None) -> str:
         if s("skills") == "all":
             lines.append("- Skills: all")
             lines.append("- Value lenses: " + ", ".join(s("value_lenses") or []))
+        if s("stage_skills"):
+            lines.append("- Analyst stage skills: " + ", ".join(s("stage_skills")))
         vendors = {**(s("data_vendors") or {}), **(s("tool_vendors") or {})}
         if vendors:
             lines.append("- Data vendors: " + ", ".join(f"{k} {v}" for k, v in vendors.items()))

@@ -1,0 +1,14 @@
+# Published packages supplied by the built-in registry.
+[stages.fundamentals]
+enable = ["buffett"]
+allow = ["duan", "li-lu"]
+
+[skills.trend]
+repo = "questflowai/investorskills"
+revision = "2844d7809a73c01e769c8c1c7ae8189788db4d9e"
+path = "skills/seykota-systematic-trend"
+resources = ["docs/podcast-list.md", "docs/reading-list.md", "docs/youtube-list.md"]
+description = "Review trend rules and whipsaw risk against the technical analyst’s Python snapshot."
+
+[stages.technical]
+enable = ["trend"]

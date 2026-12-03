@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from math import sqrt
+
 import pandas as pd
 import pytest
 
@@ -110,3 +113,168 @@ class TestSnapshotIndicatorSet:
         snap = validator.build_verified_market_snapshot("COF", "2026-05-20")
         for name in validator.DEFAULT_SNAPSHOT_INDICATORS:
             assert f"| {name} |" in snap
+
+
+def test_json_packet_from_one_batch_matches_hand_calculated_numbers(monkeypatch):
+    days = pd.bdate_range("2025-01-01", periods=206)
+    close = pd.Series(range(1, 207), dtype=float)
+    frame = pd.DataFrame(
+        {
+            "Date": days,
+            "Open": close,
+            "High": close + 1,
+            "Low": close - 1,
+            "Close": close,
+            "Volume": 1000,
+        }
+    )
+    cutoff = days[-2].date().isoformat()
+    # A later bar carries a large close. Neither indicators nor recent closes may see it.
+    frame.loc[205, "Close"] = 9999
+    calls = []
+
+    def fetch(symbol, date, *, fill_gaps):
+        calls.append((symbol, date, fill_gaps))
+        return frame.iloc[::-1]
+
+    monkeypatch.setattr(validator, "load_ohlcv", fetch)
+    output = call_tool(
+        "get_verified_market_snapshot", "ABC", cutoff, curr_date="2099-01-01", output_format="json"
+    )
+    packet = json.loads(output)
+    assert calls == [("ABC", cutoff, False)]
+    assert packet["as_of"] == packet["session_date"] == cutoff
+    assert packet["ohlcv"]["Close"] == 205
+    assert packet["recent_closes"][-1] == {"date": cutoff, "close": 205}
+    readings = packet["indicators"]
+    for indicator, expected in {
+        "close_50_sma": 180.5,
+        "close_200_sma": 105.5,
+        "boll": 195.5,
+        "boll_ub": 195.5 + 2 * sqrt(35),
+        "boll_lb": 195.5 - 2 * sqrt(35),
+        "atr": 2,
+        "rsi": 100,
+        "mfi": 100,
+    }.items():
+        assert readings[indicator]["value"] == pytest.approx(expected)
+        assert readings[indicator]["missing_reason"] is None
+
+    def weighted_ema(span):
+        weights = [(1 - 2 / (span + 1)) ** lag for lag in range(205)]
+        return sum(w * (205 - lag) for lag, w in enumerate(weights)) / sum(weights)
+
+    assert readings["macd"]["value"] == pytest.approx(weighted_ema(12) - weighted_ema(26))
+    assert readings["macd"]["parameters"] == {"fast": 12, "slow": 26, "signal": 9}
+    assert readings["rsi"]["unit"] == "index points"
+    assert readings["atr"]["unit"] == packet["price_unit"]
+    assert packet["source"] and "auto_adjust=True" in packet["adjustment"]
+    assert "| close_50_sma | 180.50 |" in validator.render_technical_packet(packet)
+    assert len(calls) == 1
+
+
+def test_short_history_and_missing_fields_do_not_produce_numeric_signals(monkeypatch):
+    data = _sample_ohlcv()
+    data.loc[data.index[-1], "High"] = float("inf")
+    monkeypatch.setattr(validator, "load_ohlcv", lambda *args, **kwargs: data)
+    packet = validator.build_technical_packet("AAPL", "2026-05-24")
+    assert packet["session_date"] == "2026-05-20"
+    assert packet["ohlcv"]["High"] is None
+    assert packet["indicators"]["mfi"]["value"] is None
+    assert "High" in packet["indicators"]["mfi"]["missing_reason"]
+    assert packet["indicators"]["close_200_sma"]["value"] is None
+    assert "200" in packet["indicators"]["close_200_sma"]["missing_reason"]
+    assert packet["indicators"]["rsi"]["value"] == 100
+    json.dumps(packet, allow_nan=False)
+
+
+def test_all_registered_daily_indicators_include_custom_computations(monkeypatch):
+    from ta_skills.data.indicator_registry import INDICATORS
+    from ta_skills.data.indicators import supertrend_by_timeframe
+
+    days = pd.bdate_range("2025-01-01", periods=255)
+    close = pd.Series([100 + ((i * 7) % 13) + i / 10 for i in range(len(days))])
+    frame = pd.DataFrame(
+        {
+            "Date": days,
+            "Open": close,
+            "High": close + 1,
+            "Low": close - 1,
+            "Close": close,
+            "Volume": 100,
+        }
+    )
+    monkeypatch.setattr(validator, "load_ohlcv", lambda *args, **kwargs: frame)
+    cutoff = days[-1].date().isoformat()
+    out = call_tool(
+        "get_verified_market_snapshot",
+        "ABC",
+        cutoff,
+        curr_date=cutoff,
+        output_format="json",
+        indicators="all",
+    )
+    readings = json.loads(out)["indicators"]
+    assert set(readings) == set(INDICATORS)
+    assert all(i["value"] is not None and not i["missing_reason"] for i in readings.values())
+    d = close.diff()
+    expected_obv = (sum(d > 0) - sum(d < 0)) * 100
+    assert readings["obv"]["value"] == expected_obv
+    assert readings["obv"]["unit"] == "vendor-reported volume units"
+    assert readings["obv"]["parameters"]["base_date"] == days[0].date().isoformat()
+    assert readings["z_score"]["value"] == pytest.approx(
+        (close.iloc[-1] - close.tail(20).mean()) / close.tail(20).std()
+    )
+    assert readings["z_score"]["unit"] == "standard deviations"
+    assert readings["supertrend"]["value"] == pytest.approx(
+        supertrend_by_timeframe(frame)["daily"]["level"]
+    )
+    signs = (close.diff(4).dropna() < 0).tolist()[::-1]
+    streak = next((i for i, side in enumerate(signs) if side != signs[0]), len(signs))
+    assert readings["td_9"]["value"] == min(streak, 9) * (1 if signs[0] else -1)
+    assert readings["td_9"]["unit"] == "signed setup count"
+
+
+def test_undefined_custom_or_volumeless_indicator_is_missing(monkeypatch):
+    frame = _sample_ohlcv()
+    frame["Close"] = 100.0
+    frame["Volume"] = 0
+    monkeypatch.setattr(validator, "load_ohlcv", lambda *args, **kwargs: frame)
+    packet = validator.build_technical_packet(
+        "ABC", "2026-05-20", indicators=["z_score", "mfi", "vwma"]
+    )
+    assert all(
+        item["value"] is None and item["missing_reason"] for item in packet["indicators"].values()
+    )
+    early = validator.build_technical_packet(
+        "ABC", "2026-04-01", indicators=["td_9", "obv", "supertrend"]
+    )
+    assert all(
+        item["value"] is None and item["missing_reason"] for item in early["indicators"].values()
+    )
+
+
+def test_supplemental_python_calculation_bypasses_configured_remote_indicator(monkeypatch):
+    from ta_skills import tools
+
+    def disallow_remote(*args):
+        pytest.fail("requested local computation attempted vendor routing")
+
+    monkeypatch.setattr(tools, "route_to_vendor", disallow_remote)
+    calls = []
+
+    def calculate(*args):
+        calls.append(args)
+        return "local calculation"
+
+    monkeypatch.setattr(tools, "get_stock_stats_indicators_window", calculate)
+    result = call_tool(
+        "get_indicators",
+        "ABC",
+        "2026-03-11",
+        curr_date="2099-12-31",
+        indicator="z_score",
+        calculation="python",
+    )
+    assert result == "local calculation"
+    assert calls == [("ABC", "z_score", "2026-03-11", 30)]

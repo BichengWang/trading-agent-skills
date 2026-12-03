@@ -17,9 +17,13 @@ Output format: JSON matching the schema in the rendered prompt.
 4. Exit 2 means validation failed and stderr says why: fix the draft once and resubmit. If the second submit also fails, reply with the error and stop. Any other non-zero exit: reply with the error and stop.
 5. Reply with one line: `sentiment: submitted` (or `sentiment: FAILED - <reason>`). Do not paste the output.
 
+## Configured stage skills
+
+If the rendered prompt lists an allowed skill that would address a material question, request it before submitting your initial draft with `uv run ta run request ALIAS --stage sentiment --run RUN`. A submission marked `provisional` hands the working draft to the orchestrator. On the revision pass, use the returned findings and submit your final analysis.
+
 ## Rules
 
-- Use only evidence from the rendered prompt. No web search, no browsing, no other skills.
+- Use only evidence from the rendered prompt. Request only stage skills offered by the run. No web search or browsing.
 - Never change the ticker or the trade date; they come from the run state.
 - Never read other roles' outputs or `state.json` directly; everything you may use is already in the rendered prompt.
 - Never edit files under the run directory other than your own draft; never edit `state.json`.

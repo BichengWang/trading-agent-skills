@@ -10,9 +10,9 @@ This is a port of the TradingAgents research logic (prompts, state transitions, 
 
 | layer | what | where |
 |---|---|---|
-| Skills | one orchestrator (`trading-research`) and 13 primary roles, plus three optional published investment skills | `skills/*/SKILL.md`, primary role templates in `skills/*/prompt*.md` |
+| Skills | one orchestrator (`trading-research`), 13 primary roles, and customer-selected hooks at analyst stages | `skills/*/SKILL.md`, graph bindings in TOML |
 | `ta` CLI | deterministic Python: data tools, run state machine and routing, prompt rendering, output validation, report writing, memory log | `src/ta_skills` |
-| Workers | Claude Code definitions for primary roles and runtime CLI hooks for published investment skills | `.claude/agents/`, `src/ta_skills/skill_hooks.py` |
+| Workers | primary-role definitions and native runtime invocation of installed or published skills | `.claude/agents/`, `src/ta_skills/skill_hooks.py` |
 
 `.claude/skills` and `.agents/skills` are symlinks to `skills/`, so Claude Code, omp and Codex find the same skills.
 
@@ -20,7 +20,7 @@ This is a port of the TradingAgents research logic (prompts, state transitions, 
 flowchart LR
   O[trading-research skill] -- ta run init / next / finish --> CLI[ta CLI]
   O -- spawns --> R[role subagent]
-  O -- ta run invoke --> P[published investment skill]
+  O -- ta run invoke --> P[configured skill]
   P -- native Markdown --> CLI
   R -- ta run prompt --> CLI
   R -- ta tool --> CLI
@@ -29,7 +29,7 @@ flowchart LR
   CLI --> REP[(report tree + memory log)]
 ```
 
-The orchestrator loops over `ta run next`. Analysts and memory run in parallel. Each selected value-investing skill then receives the analyst reports and dated evidence in its own worker. These workers run in parallel before the first bull argument. The research debate, research manager, trader, risk debate and portfolio manager then proceed one role at a time.
+The orchestrator loops over `ta run next`. Analysts and memory run in parallel. Each analyst can send its working report and data to its configured skills and use their findings in its final report. The optional cross-analyst value review runs after the analysts finish. The research debate, research manager, trader, risk debate and portfolio manager then proceed one role at a time.
 
 ### Run directory
 
@@ -75,9 +75,54 @@ scripts/research.sh NVDA 2026-10-28 --runtime codex --depth 2
 scripts/research.sh 0700.HK --runtime omp
 scripts/research.sh NVDA --skills all                    # primary roles + three published skills
 scripts/research.sh NVDA --value-lenses buffett,li-lu    # primary roles + two published skills
+scripts/research.sh NVDA --skill-graph examples/analyst-graph.toml
 ```
 
 The script runs the orchestrator through `claude -p` (permission mode `dontAsk`, tools allow-listed), `codex exec` (`workspace-write` sandbox with network, writable `~/.tradingagents` and `~/.codex`) or `omp -p`. If you move run or report dirs outside `~/.tradingagents` via env vars, grant the runtime write access to them.
+
+### Skills by analyst stage
+
+Use a TOML graph to choose which skills can contribute to the fundamentals, technical (`market`), news, and sentiment reports. An `enable` entry runs on every analysis of that stage. An `allow` entry runs only when the analyst requests it. Stages with no requested or enabled skills finish in one pass. [Runnable example](examples/analyst-graph.toml)
+
+```toml
+[stages.fundamentals]
+enable = ["buffett"]
+allow = ["duan", "li-lu"]
+
+[skills.trend-review]
+path = "../installed-skills/trend-review/SKILL.md"
+
+[stages.technical]
+enable = ["trend-review"]
+```
+
+For an installed skill, point `path` at its original entry file. Relative paths start at the TOML file. If that skill reads shared files outside its package, list them in `resources` relative to the physical entry file's directory. The run fingerprints the package and declared resources and checks them before invocation.
+
+For a public GitHub skill, supply `repo`, the full Git commit in `revision`, and the package directory in `path`. List any shared `resources` relative to the repository root. An optional `description` tells the analyst when to request it. When scheduled, the installer fetches the pinned archive over HTTPS and records its digest for subsequent offline verification. The built-in aliases `buffett`, `duan`, and `li-lu` use their registered revisions. Preview the configuration with `uv run ta skills graph FILE`. [Example with a published trend-following skill](examples/analyst-graph.toml)
+
+The analyst gathers evidence and submits a working draft. The orchestrator runs the selected skills in parallel against that draft and the stage's dated evidence. The analyst then revises the report with the returned findings before the debate starts. Unrelated analysts can keep working. The report lists the stage skills that actually ran. `--skill-graph FILE` applies to the selected analysts. Add `--skills all` to also request the separate post-analyst value review. Use `--skills primary` alone for the primary pipeline.
+
+For technical analysis, Python computes all 24 registered daily indicators from one series of OHLCV bars through the analysis date. The analyst and its skills share the recorded snapshot with the actual session date, indicator parameters, units and reasons for unavailable readings. A historical or weekly/monthly series can be fetched with `ta tool get_indicators --calculation python`. Add new numerical indicators to the Python registry and calculation code. [Indicator registry](src/ta_skills/data/indicator_registry.py) · [Snapshot calculation](src/ta_skills/data/vendors/yahoo/snapshot.py)
+
+Choose hooks that can interpret the supplied packet and read package resources. The Claude Code and omp hook workers have read tools only. Python data tools in the analyst stage handle computation for all three runtimes.
+
+To fetch the numbers in an active market stage:
+
+```bash
+uv run ta tool get_verified_market_snapshot --run "$RUN" --role market \
+  --curr-date "$TRADE_DATE" --output-format json --indicators all
+```
+
+To drive a graph by hand, request an allowed skill before submitting the stage draft, then use the node IDs returned by `next`. For example:
+
+```bash
+uv run ta run request duan --stage fundamentals --run "$RUN"
+uv run ta run submit fundamentals --file "$RUN/drafts/fundamentals.md" --run "$RUN"
+uv run ta run next --run "$RUN"
+uv run ta run invoke fundamentals.duan --runtime codex --run "$RUN"
+```
+
+Run each listed hook. When `next` returns the owning analyst again, `ta run prompt` includes the findings for its final submission. Each hook's original response is available in `outputs/<stage>.<alias>.md`.
 
 ### Value-investing review
 
